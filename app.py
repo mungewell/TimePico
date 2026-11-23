@@ -462,7 +462,10 @@ FLAG_STABILIZED   = 0x04
 FLAG_STABLE_NOW   = 0x08
 FLAG_PPS_LOCK     = 0x10
 
-PPS_FRACTIONAL_BITS = 7
+if NET_MODE == "wifi":
+    PPS_FRACTIONAL_BITS = 6     # stock Pico-W/2W can not cope with 256MHz CPU
+else:
+    PPS_FRACTIONAL_BITS = 7
 PERIOD_FRACTIONAL_BITS = 16
 UNIX_FRACTIONAL_BITS = 12
 
@@ -1123,8 +1126,6 @@ class PeerMonitor:
                 self.pending.pop(nonce, None)
 
     def handle_incoming(self):
-        global _wl_irq_flag
-
         while True:
             tstamp_irq = None
             tstamp_pkt = None
@@ -1143,38 +1144,19 @@ class PeerMonitor:
             # Timestamp ASAP after packet received
             # --- START of time critical ---
             now1 = ticks_us()
-            tstamp_irq = None
-            if wl_irq_index is not None:
-                index = wl_irq_index
-                for i in range(8):
-                    if wl_irq_data[(index - i) & 0b111][1]:
-                        tstamp = wl_irq_data[(index - i) & 0b111][0]
-                        if not HAS_RECVFROM_TS:
-                            # can't perform matching, just use latest WL-IRQ timestamp
-                            tstamp_irq = tstamp
-                            break
-                        '''
-                        if ticks_diff(now1, tstamp) > 50_000:
-                            # IRQ is too old, expire it
-                            wl_irq_data[(index - i) & 0b111][1] = False
-                            continue
-                        '''
-                        if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 0:
-                            # packet is from earlier IRQ, skip
-                            #log("Peer Skipped")
-                            continue
-                        if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 600:
-                            # packet is within 600us of WL-IRQ timestamp
-                            tstamp_irq = tstamp
-                            wl_irq_data[(index - i) & 0b111][1] = False
-                            break
+            tstamp_net = None
+            if net_irq_index is not None:
+                tstamp_net = scan_net_irq_table(tstamp_pkt)
+                if tstamp_net is not None:
+                    tstamp_net = tstamp_net >> PPS_FRACTIONAL_BITS
             elif HAS_RECVFROM_TS:
-                tstamp_irq = tstamp_pkt
+                tstamp_net = tstamp_pkt
             else:
-                tstamp_irq = now1
+                tstamp_net = now1
 
-            if tstamp_irq is not None:
-                now = CLOCK.now_unix_us(tstamp_irq)
+            if tstamp_net is not None:
+                now = CLOCK.now_unix_us(tstamp_net)
+                #now = CLOCK.now_unix_fr(tstamp_net)
             else:
                 # drop, don't send a response
                 #log("Peer No match", tstamp_pkt)
@@ -1288,6 +1270,30 @@ class PeerMonitor:
 MAX_PKT_COUNT = 5
 NETWORK_BIAS_ADJUST = 0
 HAS_RECVFROM_TS = False
+
+def scan_net_irq_table(tstamp_pkt=None, window=1000):
+    '''
+    log("Timestamp:", tstamp_pkt)
+    for i in range(8):
+        log("NET-IRQ: %d %d 0x%16.16x" % (net_irq_index, 0-i, net_irq_data[(net_irq_index - i) & 0b111][0]))
+    log("")
+    '''
+    index = net_irq_index
+    for i in range(8):
+        if net_irq_data[(index - i) & 0b111][1]:
+            tstamp = net_irq_data[(index - i) & 0b111][0]
+            if tstamp_pkt is None or not HAS_RECVFROM_TS:
+                # can't perform matching, just use latest WL-IRQ timestamp
+                return tstamp
+            if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp >> PPS_FRACTIONAL_BITS) < 0:
+                # packet is from earlier IRQ, skip
+                #log("NTP timestamp lookup skipped")
+                continue
+            if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp >> PPS_FRACTIONAL_BITS) < window:
+                # packet is within 600us of WL-IRQ timestamp
+                net_irq_data[(index - i) & 0b111][1] = False
+                return tstamp
+    return None
 
 class NTPServer:
     def __init__(self):
@@ -1442,13 +1448,13 @@ class NTPServer:
         pkt_build_us = 2500         # Typical delay in us
 
         # clear out any expired sWL-IRQs
-        if wl_irq_index is not None:
+        if net_irq_index is not None:
             now = ticks_us()
             for i in range(8):
-                if wl_irq_data[i][1]:
-                    if ticks_diff(now, wl_irq_data[i][0]) > 50_000:
+                if net_irq_data[i][1]:
+                    if ticks_diff(now, (net_irq_data[i][0]) >> PPS_FRACTIONAL_BITS) > 50_000:
                         # IRQ is too old, expire it
-                        wl_irq_data[i][1] = False
+                        net_irq_data[i][1] = False
 
         # ensure that we don't trigger GC _DURING_ packet response
         if gc.mem_free() < (count * 2048):
@@ -1487,47 +1493,20 @@ class NTPServer:
             # Timestamp ASAP after packet received
             # --- START of time critical ---
             now = ticks_us()
-            tstamp_irq = None
-            if wl_irq_index is not None:
-                '''
-                log("Timestamp:", tstamp_pkt)
-                for i in range(8):
-                    log("Wifi:", wl_irq_index, 0-i, wl_irq_data[(wl_irq_index - i) & 0b111])
-                '''
-                index = wl_irq_index
-                for i in range(8):
-                    if wl_irq_data[(index - i) & 0b111][1]:
-                        tstamp = wl_irq_data[(index - i) & 0b111][0]
-                        if not HAS_RECVFROM_TS:
-                            # can't perform matching, just use latest WL-IRQ timestamp
-                            tstamp_irq = tstamp
-                            break
-                        '''
-                        if ticks_diff(now, tstamp) > 50_000:
-                            # IRQ is too old, expire it
-                            wl_irq_data[(index - i) & 0b111][1] = False
-                            continue
-                        '''
-                        if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 0:
-                            # packet is from earlier IRQ, skip
-                            #log("NTP timestamp lookup skipped")
-                            continue
-                        if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 600:
-                            # packet is within 600us of WL-IRQ timestamp
-                            tstamp_irq = tstamp
-                            wl_irq_data[(index - i) & 0b111][1] = False
-                            break
+            tstamp_net = None
+            if net_irq_index is not None:
+                tstamp_net = scan_net_irq_table(tstamp_pkt)
             elif HAS_RECVFROM_TS:
-                tstamp_irq = tstamp_pkt
+                tstamp_net = (tstamp_pkt << PPS_FRACTIONAL_BITS)
             else:
-                tstamp_irq = now
+                tstamp_net = (now << PPS_FRACTIONAL_BITS)
 
-            if tstamp_irq is not None:
-                #now1 = CLOCK.now_unix_us(tstamp_irq)
-                now1 = CLOCK.now_unix_fr(tstamp_irq << PPS_FRACTIONAL_BITS)
+            if tstamp_net is not None:
+                #now1 = CLOCK.now_unix_us(tstamp_net)
+                now1 = CLOCK.now_unix_fr(tstamp_net)
             else:
                 # drop, do not sent a response packet
-                #log("NTP No timestamp match", tstamp_pkt)
+                log("NTP No timestamp match", tstamp_pkt)
                 continue
             if now1 is None:
                 continue
@@ -2541,17 +2520,17 @@ _pps_flag = False
 _pps_sm = None
 
 # store the last 8 'sWL-IRQ' timestamps
-wl_irq_data = [[0, False],[0, False],[0, False],[0, False],
+net_irq_data = [[0, False],[0, False],[0, False],[0, False],
                [0, False],[0, False],[0, False],[0, False]]
-wl_irq_index = None
+net_irq_index = None
 
 # as global to prevent GC clearing them...
 dma_relay = None
 dma_detect = None
 dma_trashcan = bytearray(4)
 
-dma_wl_timestamp = None
-dma_wl_trigger = None
+dma_net_timestamp = None
+dma_net_trigger = None
 
 @rp2.asm_pio()
 def pio_relay():
@@ -2564,7 +2543,7 @@ def pio_relay():
 
     wrap()
 
-@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
+@rp2.asm_pio()
 def pio_detect_gpio():
     pull(block)
     mov(y, osr)
@@ -2591,11 +2570,7 @@ def pio_detect_gpio():
     jmp(pin, "wait_for_low")
     jmp("wait_for_high2")
 
-@rp2.asm_pio()
-def pio_nop():
-    nop()
-
-@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
+@rp2.asm_pio(fifo_join=rp2.PIO.JOIN_RX)
 def pio_detect_gpio_count():
     mov(x, null)
     jmp(x_dec, "sync_1")
@@ -2633,7 +2608,7 @@ def pio_detect_gpio_count():
     label("dec_5")
     jmp("wait_for_it")
 
-@rp2.asm_pio(sideset_init=[rp2.PIO.OUT_LOW])
+@rp2.asm_pio(sideset_init=[rp2.PIO.OUT_LOW], fifo_join=rp2.PIO.JOIN_RX)
 def pio_both_pins_high():
     label("check_pins")
     mov(isr, invert(null)) .side(0) # clear output before checking pins
@@ -2658,7 +2633,7 @@ def pio_both_pins_high():
     jmp(x_dec, "check_pins")        # jump if x!=0
     wrap()
 
-@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
+@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW, fifo_join=rp2.PIO.JOIN_RX)
 def pio_detect_gpio_falling():
     label("wait_for_low")
     jmp(pin, "wait_for_low")
@@ -2688,7 +2663,6 @@ class timestamp(object):
         if sm_usec.rx_fifo() or sm_pio.rx_fifo():
             while sm_usec.rx_fifo():
                 data = sm_usec.get()
-            time.sleep_ms(10)
             while sm_pio.rx_fifo():
                 data = sm_pio.get()
 
@@ -2706,7 +2680,7 @@ class timestamp(object):
                     pio_data = sm_pio.get()
             else:
                 # something went very wrong...
-                self.flush_fifos(sm_usec, sm_pio)
+                self.purge_fifos(sm_usec, sm_pio)
                 return False
 
         if usec_data is not None and pio_data is not None:
@@ -2735,16 +2709,23 @@ class timestamp(object):
             return True
         return False
 
-def _wl_irq(pin):
-    global wl_irq_data, wl_irq_index
+def net_irq_handler(sm):
+    global net_timestamp
+    global net_irq_data, net_irq_index
 
-    if wl_irq_index is None:
-        wl_irq_index = 0
+    if net_irq_index is None:
+        net_irq_index = 0
 
+    '''
     while _pps_sm[4].rx_fifo():
-        wl_irq_index += 1
-        wl_irq_data[wl_irq_index & 0b111][0] = _pps_sm[4].get() & 0x3FFFFFFF
-        wl_irq_data[wl_irq_index & 0b111][1] = True
+        net_irq_index += 1
+        net_irq_data[net_irq_index & 0b111][0] = _pps_sm[4].get() & 0x3FFFFFFF
+        net_irq_data[net_irq_index & 0b111][1] = True
+    '''
+    while net_timestamp.blend_fifos(_pps_sm[4], _pps_sm[3]):
+        net_irq_index += 1
+        net_irq_data[net_irq_index & 0b111][0] = net_timestamp.value
+        net_irq_data[net_irq_index & 0b111][1] = True
 
 def nudge_lock(sm):
     # Enable CLOCK_GPOUT0 at same divisor/phase as 1us counter
@@ -2815,23 +2796,31 @@ def nudge_lock(sm):
 def setup_pps_pio_dma():
     global _pps_sm, pps_timestamp
     global dma_relay, dma_detect
-    global dma_wl_timestamp, dma_wl_trigger
+
+    global net_timestamp
+    global dma_net_timestamp, dma_net_trigger
 
     if not ENABLE_PPS:
         return None
 
-    # set the CPU clock, to allow PIO cycle to exactly match to 1us
-    if freq() != 256000000:
-        freq(256000000)
+    # set the CPU clock, to allow PIO cycle to be an exact multiple of 1us
+    if PPS_FRACTIONAL_BITS == 7:
+        if freq() != 256000000:
+            freq(256000000)
+    elif PPS_FRACTIONAL_BITS == 6:
+        if freq() != 128000000:
+            freq(128000000)
     log("CPU Freq:", freq())
 
     # Set up the state machines to run as fast a possible
     _pps_sm = []
     _pps_sm.append(rp2.StateMachine(0, pio_relay, freq=freq()))
     if NET_MODE == "wifi":
+        # GPIO23 so we use CLK_GPOUT0
         _pps_sm.append(rp2.StateMachine(1, pio_detect_gpio, freq=freq(),
                                jmp_pin=Pin(21)))
     else:
+        # GPIO21 so we use CLK_GPOUT1
         _pps_sm.append(rp2.StateMachine(1, pio_detect_gpio, freq=freq(),
                                jmp_pin=Pin(23)))
 
@@ -2842,23 +2831,36 @@ def setup_pps_pio_dma():
 
     _pps_sm.append(rp2.StateMachine(2, pio_detect_gpio_count, freq=freq(),
                                jmp_pin=Pin(PPS_GPIO)))
-    _pps_sm.append(rp2.StateMachine(3, pio_nop, freq=freq()))
+    '''
+    #_pps_sm.append(rp2.StateMachine(3, pio_nop, freq=freq(),
+    _pps_sm.append(rp2.StateMachine(3, pio_detect_gpio_count, freq=freq(),
+                               jmp_pin=Pin(WIZ_IRQ)))
 
-    # PIO to recreate synthetic-WL-IRQ
+    # clone 'count' SM2 onto 'nop' SM3 (ie overwrite 'SM3_EXECCTRL')
+    # 'nop' will then just continue running into SM2's address space
+    mem32[PIO0_BASE + 0x114] = (mem32[PIO0_BASE + 0xFC] & 0xE0FFFFFF) | (WIZ_IRQ << 24)
+    mem32[PIO0_BASE + 0x118] = mem32[PIO0_BASE + 0x100]
+    '''
+
     if NET_MODE == "wifi":
-        p = Pin(26, Pin.IN)
+        _pps_sm.append(rp2.StateMachine(3, pio_detect_gpio_count, freq=freq(),
+                               jmp_pin=Pin(26)))
 
-        # note: Pico-1W something else which is using PIO1-0
+        # PIO to recreate synthetic-WL-IRQ
+        # note: Pico-1W/2W has already used '4' (PIO1-0) for the CYW43 driver
         _pps_sm.append(rp2.StateMachine(5, pio_relay, freq=freq()))
-        _pps_sm.append(rp2.StateMachine(6, pio_both_pins_high, freq=int(freq()/64),
+        _pps_sm.append(rp2.StateMachine(6, pio_both_pins_high, freq=int(freq()/32),
                                in_base=Pin(24),
                                sideset_base=Pin(26)))
-        p.irq(trigger=Pin.IRQ_RISING, handler=_wl_irq)
-    else:
+        _pps_sm[4].irq(handler=net_irq_handler, hard=False)
+    elif NET_MODE == "wiznet":
+        _pps_sm.append(rp2.StateMachine(3, pio_detect_gpio_count, freq=freq(),
+                               jmp_pin=Pin(WIZ_IRQ)))
+
         _pps_sm.append(rp2.StateMachine(5, pio_relay, freq=freq()))
         _pps_sm.append(rp2.StateMachine(6, pio_detect_gpio_falling, freq=freq(),
-                               jmp_pin=Pin(21)))
-        _pps_sm[4].irq(handler=_wl_irq, hard=False)
+                               jmp_pin=Pin(WIZ_IRQ)))
+        _pps_sm[4].irq(handler=net_irq_handler, hard=False)
 
     # Allocate DMA channel(s)
     dma_relay = rp2.DMA()
@@ -2909,7 +2911,7 @@ def setup_pps_pio_dma():
         trigger=True)
 
     # repeated attempts to enable 1us counter output, may fail
-    log("attempting to nudge-lock")
+    #log("attempting to nudge-lock")
     for i in range(5, 0, -1):
         if nudge_lock(_pps_sm[0]) == True:
             break
@@ -2948,53 +2950,56 @@ def setup_pps_pio_dma():
         trigger=False)
     dma_detect.active(1)
 
-    log("Ensure 1PPS FIFOs are flushed")
+    log("Ensure FIFOs are flushed")
     pps_timestamp.purge_fifos(_pps_sm[0], _pps_sm[2])
 
-    if True: #NET_MODE == "wifi":
-        dma_wl_timestamp = rp2.DMA()
-        dma_wl_trigger = rp2.DMA()
+    net_timestamp = timestamp()
+    net_timestamp.purge_fifos(_pps_sm[4], _pps_sm[3])
+
+    if NET_MODE == "wifi" or NET_MODE == "wiznet":
+        dma_net_timestamp = rp2.DMA()
+        dma_net_trigger = rp2.DMA()
 
         # configure for 32-bit timestamps
-        dma_wl_timestamp_ctrl = dma_wl_timestamp.pack_ctrl(
+        dma_net_timestamp_ctrl = dma_net_timestamp.pack_ctrl(
             #treq_sel=0,                  # DREQ_PIO0_TX0 - As fast as possible?
             size=2,                      # 4-byte transfers
             inc_read=False,              # Don't Increment read address each time you send
             inc_write=False,             # Write address stays the same (the Pio TX-FIFO)
 
             high_pri = True,
-            chain_to = dma_wl_trigger.channel,
+            chain_to = dma_net_trigger.channel,
             enable=True)
 
-        dma_wl_trigger_ctrl = dma_wl_trigger.pack_ctrl(
+        dma_net_trigger_ctrl = dma_net_trigger.pack_ctrl(
             treq_sel=14,                    # DREQ_PIO1_RX2
             size=2,                         # 4-byte transfers
             inc_read=False,                 # Don't Increment read address each time you send
             inc_write=False,                # Write address stays the same (the Pio TX-FIFO)
 
             high_pri = True,
-            chain_to = dma_wl_timestamp.channel,
+            chain_to = dma_net_timestamp.channel,
             enable=True)
 
         # Begin data transfer:
-        dma_wl_timestamp.config(
+        dma_net_timestamp.config(
             read=TIMERBASE + 0x28,          # Address of TIMERAWL Register (u-sec counter)
             write=_pps_sm[4],               # State machine object. This should go to the TX-FIFO.
             count=1,
-            ctrl=dma_wl_timestamp_ctrl,
+            ctrl=dma_net_timestamp_ctrl,
             trigger=False)
 
-        dma_wl_trigger.config(
+        dma_net_trigger.config(
             read=_pps_sm[5],
             write=dma_trashcan,             # discard data
             count=1,
-            ctrl=dma_wl_trigger_ctrl,
+            ctrl=dma_net_trigger_ctrl,
             trigger=True)
 
     if NET_MODE == "wifi":
         log("synthetic-WL-IRQ monitor enabled on GPIO26")
-    else:
-        log("WIZNET-IRQ monitor enabled on GPIO21")
+    elif NET_MODE == "wiznet":
+        log("WIZNET-IRQ monitor enabled on GPIO%d" % WIZ_IRQ)
 
     log("PPS PIO/DMA enabled on GPIO", PPS_GPIO)
     return
