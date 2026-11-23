@@ -58,7 +58,7 @@ GPS_RX = 1                       # Pico GPIO1 <- GPS TX
 
 # PPS input
 ENABLE_PPS = True
-PPS_GPIO = 16                    # Pico GPIO16 (physical pin 21)
+PPS_GPIO = 15                    # Pico GPIO15 (physical pin 20)
 PPS_PULLDOWN = True
 
 # Network interface
@@ -74,9 +74,10 @@ STATIC_IP = ("127.0.0.1", "255.255.255.0", "127.0.0.1", "127.0.0.1")  # ip,mask,
 WIZ_SPI_ID = 0
 WIZ_SCK = 18
 WIZ_MOSI = 19
-WIZ_MISO = 20                  # NOTE: avoid conflict with PPS on GPIO16
+WIZ_MISO = 16                  # NOTE: avoid conflict with PPS on GPIO16
 WIZ_CS = 17
-WIZ_RST = 15                   # wire W5x00 reset here (or change)
+WIZ_RST = 20                   # wire W5x00 reset here (or change)
+WIZ_IRQ = 21
 
 # NTP
 NTP_PORT = 123
@@ -176,9 +177,8 @@ FW_CANDIDATE_FILE = "app_next.py"
 FW_PENDING_FILE = "update_pending.txt"
 FW_MAX_UPLOAD_BYTES = 300000   # safety cap; set 0 to disable cap
 
-
 # Watchdog
-ENABLE_WDT = True
+ENABLE_WDT = False
 WDT_TIMEOUT_MS = 8000
 
 DEBUG = True
@@ -201,7 +201,6 @@ try:
 except ImportError:
     import binascii as ubinascii  # type: ignore
 
-import machine
 from machine import Pin, I2C, UART, mem32
 try:
     from machine import WDT
@@ -713,6 +712,7 @@ class ClockDiscipline:
         if self.gps_lock and self.pps_locked and (self.pps_anchor_unix_s is not None) and self.pps_present():
             self.last_trusted_ref_ms = nowms
 
+            '''
             if self.ever_stabilized:
                 local_now = self.now_unix_us()
                 if local_now is not None:
@@ -721,6 +721,7 @@ class ClockDiscipline:
                         self.suspect = True
                         log("ALERT: GPS step too large after stabilization:", err, "us -> SUSPECT")
                         return
+            '''
 
             self._stable_run_s += 1
             if (not self.ever_stabilized) and self._stable_run_s >= GPS_STABLE_S:
@@ -1142,26 +1143,36 @@ class PeerMonitor:
             # Timestamp ASAP after packet received
             # --- START of time critical ---
             now1 = ticks_us()
-            index = wl_irq_index
-            for i in range(8):
-                if wl_irq_data[(index - i) & 0b111][1]:
-                    tstamp = wl_irq_data[(index - i) & 0b111][0]
-                    if not HAS_RECVFROM_TS:
-                        # can't perform matching, just use latest WL-IRQ timestamp
-                        tstamp_irq = tstamp
-                        break
-                    if ticks_diff(now1, tstamp) > 50_000:
-                        # IRQ is too old, expire it
-                        wl_irq_data[(index - i) & 0b111][1] = False
-                        continue
-                    if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 0:
-                        # packet is from earlier IRQ, skip
-                        #log("Peer Skipped")
-                        continue
-                    if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 600:
-                        # packet is within 600us of WL-IRQ timestamp
-                        tstamp_irq = tstamp
-                        wl_irq_data[(index - i) & 0b111][1] = False
+            tstamp_irq = None
+            if wl_irq_index is not None:
+                index = wl_irq_index
+                for i in range(8):
+                    if wl_irq_data[(index - i) & 0b111][1]:
+                        tstamp = wl_irq_data[(index - i) & 0b111][0]
+                        if not HAS_RECVFROM_TS:
+                            # can't perform matching, just use latest WL-IRQ timestamp
+                            tstamp_irq = tstamp
+                            break
+                        '''
+                        if ticks_diff(now1, tstamp) > 50_000:
+                            # IRQ is too old, expire it
+                            wl_irq_data[(index - i) & 0b111][1] = False
+                            continue
+                        '''
+                        if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 0:
+                            # packet is from earlier IRQ, skip
+                            #log("Peer Skipped")
+                            continue
+                        if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 600:
+                            # packet is within 600us of WL-IRQ timestamp
+                            tstamp_irq = tstamp
+                            wl_irq_data[(index - i) & 0b111][1] = False
+                            break
+            elif HAS_RECVFROM_TS:
+                tstamp_irq = tstamp_pkt
+            else:
+                tstamp_irq = now1
+
             if tstamp_irq is not None:
                 now = CLOCK.now_unix_us(tstamp_irq)
             else:
@@ -1430,6 +1441,15 @@ class NTPServer:
         count = MAX_PKT_COUNT
         pkt_build_us = 2500         # Typical delay in us
 
+        # clear out any expired sWL-IRQs
+        if wl_irq_index is not None:
+            now = ticks_us()
+            for i in range(8):
+                if wl_irq_data[i][1]:
+                    if ticks_diff(now, wl_irq_data[i][0]) > 50_000:
+                        # IRQ is too old, expire it
+                        wl_irq_data[i][1] = False
+
         # ensure that we don't trigger GC _DURING_ packet response
         if gc.mem_free() < (count * 2048):
             #log("whoops, GC happened", CLOCK.now_unix_us())
@@ -1467,32 +1487,41 @@ class NTPServer:
             # Timestamp ASAP after packet received
             # --- START of time critical ---
             now = ticks_us()
-            '''
-            log("Timestamp:", tstamp_pkt)
-            for i in range(8):
-                log("Wifi:", wl_irq_index, 0-i, wl_irq_data[(wl_irq_index - i) & 0b111])
-            '''
-            index = wl_irq_index
             tstamp_irq = None
-            for i in range(8):
-                if wl_irq_data[(index - i) & 0b111][1]:
-                    tstamp = wl_irq_data[(index - i) & 0b111][0]
-                    if not HAS_RECVFROM_TS:
-                        # can't perform matching, just use latest WL-IRQ timestamp
-                        tstamp_irq = tstamp
-                        break
-                    if ticks_diff(now, tstamp) > 50_000:
-                        # IRQ is too old, expire it
-                        wl_irq_data[(index - i) & 0b111][1] = False
-                        continue
-                    if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 0:
-                        # packet is from earlier IRQ, skip
-                        #log("NTP timestamp lookup skipped")
-                        continue
-                    if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 600:
-                        # packet is within 600us of WL-IRQ timestamp
-                        tstamp_irq = tstamp
-                        wl_irq_data[(index - i) & 0b111][1] = False
+            if wl_irq_index is not None:
+                '''
+                log("Timestamp:", tstamp_pkt)
+                for i in range(8):
+                    log("Wifi:", wl_irq_index, 0-i, wl_irq_data[(wl_irq_index - i) & 0b111])
+                '''
+                index = wl_irq_index
+                for i in range(8):
+                    if wl_irq_data[(index - i) & 0b111][1]:
+                        tstamp = wl_irq_data[(index - i) & 0b111][0]
+                        if not HAS_RECVFROM_TS:
+                            # can't perform matching, just use latest WL-IRQ timestamp
+                            tstamp_irq = tstamp
+                            break
+                        '''
+                        if ticks_diff(now, tstamp) > 50_000:
+                            # IRQ is too old, expire it
+                            wl_irq_data[(index - i) & 0b111][1] = False
+                            continue
+                        '''
+                        if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 0:
+                            # packet is from earlier IRQ, skip
+                            #log("NTP timestamp lookup skipped")
+                            continue
+                        if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp) < 600:
+                            # packet is within 600us of WL-IRQ timestamp
+                            tstamp_irq = tstamp
+                            wl_irq_data[(index - i) & 0b111][1] = False
+                            break
+            elif HAS_RECVFROM_TS:
+                tstamp_irq = tstamp_pkt
+            else:
+                tstamp_irq = now
+
             if tstamp_irq is not None:
                 #now1 = CLOCK.now_unix_us(tstamp_irq)
                 now1 = CLOCK.now_unix_fr(tstamp_irq << PPS_FRACTIONAL_BITS)
@@ -2457,7 +2486,11 @@ def network_init_with_portal(boot_ms):
         )
         cs = Pin(WIZ_CS, Pin.OUT)
         rst = Pin(WIZ_RST, Pin.OUT)
-        nic = network.WIZNET5K(spi, cs, rst)
+        irq = Pin(WIZ_IRQ, Pin.IN)
+        try:
+            nic = network.WIZNET5K(spi, cs, rst, irq)
+        except:
+            nic = network.WIZNET6K(spi, cs, rst, irq)
         nic.active(True)
         if USE_STATIC_IP:
             nic.ifconfig(STATIC_IP)
@@ -2475,7 +2508,9 @@ def init_led():
 
 # ---------------- PPS IRQ plumbing ----------------
 
+import rp2
 from os import uname
+from machine import freq
 
 if 'RP2040' in uname().machine:
     CLOCKS_BASE = 0x40008000
@@ -2483,7 +2518,7 @@ if 'RP2040' in uname().machine:
     TIMERBASE = 0x40054000
     PIO0_BASE = 0x50200000
 
-    CLOCK_GPOUT0 = 8
+    FUNC_CLOCK_GPOUT = 8
     DIV_OFFSET = 8
     REF_CLK = 0xA
     WATCHDOG_COUNT = 0x40058000 + 0x2C
@@ -2495,7 +2530,7 @@ else:
     #TIMERBASE = 0x400b8000      # Timer1
     PIO0_BASE = 0x50200000
 
-    CLOCK_GPOUT0 = 9
+    FUNC_CLOCK_GPOUT = 9
     DIV_OFFSET = 16
     REF_CLK = 0xB
     WATCHDOG_COUNT = 0x40108000 + 0x20
@@ -2508,7 +2543,7 @@ _pps_sm = None
 # store the last 8 'sWL-IRQ' timestamps
 wl_irq_data = [[0, False],[0, False],[0, False],[0, False],
                [0, False],[0, False],[0, False],[0, False]]
-wl_irq_index = 0
+wl_irq_index = None
 
 # as global to prevent GC clearing them...
 dma_relay = None
@@ -2518,16 +2553,6 @@ dma_trashcan = bytearray(4)
 dma_wl_timestamp = None
 dma_wl_trigger = None
 
-import rp2
-from os import uname
-from machine import freq
-
-if 'RP2350' in uname().machine:
-    TIMERBASE = 0x400b0000      # Timer0
-    #TIMERBASE = 0x400b8000      # Timer1
-else: # rp2040
-    TIMERBASE = 0x40054000
-
 @rp2.asm_pio()
 def pio_relay():
     wrap_target()
@@ -2535,6 +2560,7 @@ def pio_relay():
     pull(block)                 # Pull 32-bit from TX-FIFO to ISR
     mov(isr, osr)               # copy ISR to OSR
     push(block)                 # Push 32-bit from OSR to RX-FIFO
+    irq(rel(0))
 
     wrap()
 
@@ -2564,6 +2590,10 @@ def pio_detect_gpio():
     label("wait_for_high2")
     jmp(pin, "wait_for_low")
     jmp("wait_for_high2")
+
+@rp2.asm_pio()
+def pio_nop():
+    nop()
 
 @rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
 def pio_detect_gpio_count():
@@ -2628,14 +2658,89 @@ def pio_both_pins_high():
     jmp(x_dec, "check_pins")        # jump if x!=0
     wrap()
 
-@rp2.asm_pio()
-def pio_nop():
-    wrap_target()
-    irq(block, 4)               # Wait for sync'ed start,
-    wrap()
+@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
+def pio_detect_gpio_falling():
+    label("wait_for_low")
+    jmp(pin, "wait_for_low")
+
+    label("pin_is_low")
+    push(noblock)
+
+    label("wait_for_high")
+    jmp(pin, "wait_for_low")
+    jmp("wait_for_high")
+
+class timestamp(object):
+    def __init__(self):
+        self.value = None
+        self.locked = None
+        self.correlation = 0xAAAAAAAA
+        self.corbits = 8
+
+    def reset_lock(self, corbits = 8):
+        if int(corbits) > 1 and int(corbits) <= 32:
+            self.corbits = int(corbits)
+
+        self.locked = None
+        self.correlation = 0xAAAAAAAA
+
+    def purge_fifos(self, sm_usec, sm_pio):
+        if sm_usec.rx_fifo() or sm_pio.rx_fifo():
+            while sm_usec.rx_fifo():
+                data = sm_usec.get()
+            time.sleep_ms(10)
+            while sm_pio.rx_fifo():
+                data = sm_pio.get()
+
+        self.reset_lock()
+
+    def blend_fifos(self, sm_usec, sm_pio):
+        usec_data = None
+        pio_data = None
+
+        if sm_usec.rx_fifo():
+            usec_data = sm_usec.get() & 0x3FFFFFFF
+
+            if sm_pio.rx_fifo():
+                if sm_pio.rx_fifo():
+                    pio_data = sm_pio.get()
+            else:
+                # something went very wrong...
+                self.flush_fifos(sm_usec, sm_pio)
+                return False
+
+        if usec_data is not None and pio_data is not None:
+            # XOR the usec and PIO data, ie comapare odd/even of the lowest (whole) digit
+            test_bit = (usec_data & 1) ^ ((pio_data >> PPS_FRACTIONAL_BITS) & 1)
+            self.correlation = ((self.correlation & 0x7FFFFFFF) << 1) + test_bit
+
+            if self.locked is None:
+                corr_test = (1 << self.corbits) - 1
+                if (self.correlation & corr_test) == corr_test:
+                    self.locked = False
+                elif (self.correlation & corr_test) == 0:
+                    self.locked = True
+
+                # just send us value
+                self.value = usec_data << PPS_FRACTIONAL_BITS
+            else:
+                if test_bit == self.locked:
+                    # correct for late DMA
+                    usec_data = ticks_add(usec_data, -1)
+
+                # blend together
+                self.value = (usec_data << PPS_FRACTIONAL_BITS) + \
+                        (pio_data & ((1 << PPS_FRACTIONAL_BITS) - 1))
+
+            return True
+        return False
 
 def _wl_irq(pin):
     global wl_irq_data, wl_irq_index
+
+    if wl_irq_index is None:
+        wl_irq_index = 0
+
     while _pps_sm[4].rx_fifo():
         wl_irq_index += 1
         wl_irq_data[wl_irq_index & 0b111][0] = _pps_sm[4].get() & 0x3FFFFFFF
@@ -2649,13 +2754,31 @@ def nudge_lock(sm):
     else:
         divider = mem32[WATCHDOG_COUNT-4] & 0x1FF
 
-    # select pin mode CLOCK_GPOUT0 (Func F8/F9) on Pin 21
-    mem32[IO_BANK0_BASE + 0xAC] = CLOCK_GPOUT0
+    # select pin mode CLOCK_GPOUT0 (Func F8/F9) on GPIO21
+    if NET_MODE == "wifi":
+        # use GPOUT0 (GPIO21)
+        mem32[IO_BANK0_BASE + 0xAC] = FUNC_CLOCK_GPOUT
+        '''
+        # RP2350 can also use GPOUT0 (GPIO13)
+        mem32[IO_BANK0_BASE + 0x6C] = FUNC_CLOCK_GPOUT
+        '''
 
-    # select divider to match Watchdog's 1us tick, derrived from Ref-Clk
-    mem32[CLOCKS_BASE + 0x00] = 0
-    mem32[CLOCKS_BASE + 0x04] = divider << DIV_OFFSET
-    mem32[CLOCKS_BASE + 0x00] = (1 << 11) + (REF_CLK << 5)
+        # select divider to match Watchdog's 1us tick, derrived from Ref-Clk
+        mem32[CLOCKS_BASE + 0x00] = 0
+        mem32[CLOCKS_BASE + 0x04] = divider << DIV_OFFSET
+        mem32[CLOCKS_BASE + 0x00] = (1 << 11) + (REF_CLK << 5)
+    else:
+        # use GPOUT1 (GPIO23) instead
+        mem32[IO_BANK0_BASE + 0xBC] = FUNC_CLOCK_GPOUT
+        '''
+        # RP2350 can also use GPOUT1 (GPIO15)
+        mem32[IO_BANK0_BASE + 0x7C] = FUNC_CLOCK_GPOUT
+        '''
+
+        # select divider to match Watchdog's 1us tick, derrived from Ref-Clk
+        mem32[CLOCKS_BASE + 0x0C] = 0
+        mem32[CLOCKS_BASE + 0x10] = divider << DIV_OFFSET
+        mem32[CLOCKS_BASE + 0x0C] = (1 << 11) + (REF_CLK << 5)
 
     loops = divider * 2
     count = 2
@@ -2676,16 +2799,21 @@ def nudge_lock(sm):
                         return False
 
                     # nudge CLOCK_GPOUT0 to change phase slightly
-                    #print("Nudge CLOCK_GPOUT0")
-                    mem32[CLOCKS_BASE + 0x00] = mem32[CLOCKS_BASE + 0x00] | (1 << 20)
-                    mem32[CLOCKS_BASE + 0x00] = mem32[CLOCKS_BASE + 0x00] & 0xFFEFFFFF
+                    if NET_MODE == "wifi":
+                        #log("Nudge CLOCK_GPOUT0")
+                        mem32[CLOCKS_BASE + 0x00] = mem32[CLOCKS_BASE + 0x00] | (1 << 20)
+                        mem32[CLOCKS_BASE + 0x00] = mem32[CLOCKS_BASE + 0x00] & 0xFFEFFFFF
+                    else:
+                        #log("Nudge CLOCK_GPOUT1")
+                        mem32[CLOCKS_BASE + 0x0C] = mem32[CLOCKS_BASE + 0x0C] | (1 << 20)
+                        mem32[CLOCKS_BASE + 0x0C] = mem32[CLOCKS_BASE + 0x0C] & 0xFFEFFFFF
                     count = 2
                 else:
                     log("Nudge-Lock Success")
                     return True
 
 def setup_pps_pio_dma():
-    global _pps_sm
+    global _pps_sm, pps_timestamp
     global dma_relay, dma_detect
     global dma_wl_timestamp, dma_wl_trigger
 
@@ -2700,8 +2828,12 @@ def setup_pps_pio_dma():
     # Set up the state machines to run as fast a possible
     _pps_sm = []
     _pps_sm.append(rp2.StateMachine(0, pio_relay, freq=freq()))
-    _pps_sm.append(rp2.StateMachine(1, pio_detect_gpio, freq=freq(),
+    if NET_MODE == "wifi":
+        _pps_sm.append(rp2.StateMachine(1, pio_detect_gpio, freq=freq(),
                                jmp_pin=Pin(21)))
+    else:
+        _pps_sm.append(rp2.StateMachine(1, pio_detect_gpio, freq=freq(),
+                               jmp_pin=Pin(23)))
 
     # 'detect' only trigger DMA every x inputs
     _pps_sm[1].put(2000)
@@ -2722,6 +2854,11 @@ def setup_pps_pio_dma():
                                in_base=Pin(24),
                                sideset_base=Pin(26)))
         p.irq(trigger=Pin.IRQ_RISING, handler=_wl_irq)
+    else:
+        _pps_sm.append(rp2.StateMachine(5, pio_relay, freq=freq()))
+        _pps_sm.append(rp2.StateMachine(6, pio_detect_gpio_falling, freq=freq(),
+                               jmp_pin=Pin(21)))
+        _pps_sm[4].irq(handler=_wl_irq, hard=False)
 
     # Allocate DMA channel(s)
     dma_relay = rp2.DMA()
@@ -2772,6 +2909,7 @@ def setup_pps_pio_dma():
         trigger=True)
 
     # repeated attempts to enable 1us counter output, may fail
+    log("attempting to nudge-lock")
     for i in range(5, 0, -1):
         if nudge_lock(_pps_sm[0]) == True:
             break
@@ -2781,27 +2919,24 @@ def setup_pps_pio_dma():
 
     dma_detect.active(0)
 
-    log("Starting last StateMachine, so it syncs to 1us tick")
+    log("Starting 1PPS StateMachine, confirm it syncs to 1us tick")
     for m in _pps_sm:
         m.active(1)
-    '''
-    _pps_sm[2].active(1)
-    '''
-    while not _pps_sm[2].rx_fifo():
-        _pps_sm[2].active(1)
-        time.sleep(0.1)
+    while True:
+        time.sleep_ms(10)
+        #log("Addr 0x0104 = 0x%8.8x" % (mem32[PIO0_BASE + 0x104]))
+        inst = mem32[PIO0_BASE + 0x108]
+        if inst != 0xA023:      # 'irq(block, 4)'
+            break
+        log("Instruction 0x%8.8x" % inst)
 
     log("Shutdown 2nd SM, reconfigure and restart")
     _pps_sm[1].active(0)
     _pps_sm[1].restart()
-    while _pps_sm[0].rx_fifo():
-        data = _pps_sm[0].get()
-    while _pps_sm[1].rx_fifo():
-        data = _pps_sm[1].get()
 
-    # change JmpPin to sense GPIO16
-    mem32[PIO0_BASE + 0xE4] = mem32[PIO0_BASE + 0xE4] & 0xF0FFFFFF| (16 << 24)
-    _pps_sm[1].put(0)               # trigger DMA every time
+    # change JmpPin to sense PPS_GPIO
+    mem32[PIO0_BASE + 0xE4] = (mem32[PIO0_BASE + 0xE4] & 0xE0FFFFFF) | (PPS_GPIO << 24)
+    _pps_sm[1].put(0)               # trigger DMA every occurance
     _pps_sm[1].active(1)
 
     # reconfigure DMA to read 1us counter and restart it
@@ -2813,8 +2948,10 @@ def setup_pps_pio_dma():
         trigger=False)
     dma_detect.active(1)
 
+    log("Ensure 1PPS FIFOs are flushed")
+    pps_timestamp.purge_fifos(_pps_sm[0], _pps_sm[2])
 
-    if NET_MODE == "wifi":
+    if True: #NET_MODE == "wifi":
         dma_wl_timestamp = rp2.DMA()
         dma_wl_trigger = rp2.DMA()
 
@@ -2854,7 +2991,10 @@ def setup_pps_pio_dma():
             ctrl=dma_wl_trigger_ctrl,
             trigger=True)
 
+    if NET_MODE == "wifi":
         log("synthetic-WL-IRQ monitor enabled on GPIO26")
+    else:
+        log("WIZNET-IRQ monitor enabled on GPIO21")
 
     log("PPS PIO/DMA enabled on GPIO", PPS_GPIO)
     return
@@ -2904,11 +3044,9 @@ def main():
     uart.init(bits=8, parity=None, stop=1)
 
     #setup_pps()
+    global _pps_sm, pps_timestamp
+    pps_timestamp = timestamp()
     setup_pps_pio_dma()
-
-    validation = None
-    correlation = 0xAAAAAAAA
-    corr_test = (1 << 8) - 1
 
     nic, nic_mode, portal = network_init_with_portal(boot_ms)
 
@@ -2951,44 +3089,13 @@ def main():
 
         # PPS event
         global _pps_flag, _pps_tick
-        global _pps_sm
-        usec_data = None
-        pio_data = None
-        if _pps_sm and _pps_sm[0].rx_fifo():
-            while _pps_sm[0].rx_fifo():
-                usec_data = _pps_sm[0].get() & 0x3FFFFFFF
-            #log("PPS timestamped by 1us at 0x%8.8x" % usec_data)
-
-            if _pps_sm[2].rx_fifo():
-                while _pps_sm[2].rx_fifo():
-                    pio_data = _pps_sm[2].get()
-                #log("PPS timestamped by PIO at 0x%8.8x %d 0x%2.2x" % (pio_data, \
-                #            (pio_data >> PPS_FRACTIONAL_BITS) & 1, pio_data & 0x7F))
-
-        if usec_data is not None and pio_data is not None:
-            # XOR the usec and PIO data, ie comapare odd/even of the lowest (whole) digit
-            corr_bit = (usec_data & 1) ^ ((pio_data >> PPS_FRACTIONAL_BITS) & 1)
-            correlation = ((correlation & 0x7FFFFFFF) << 1) + corr_bit
-
-            if validation is None:
-                log("PPS Correlating %d : 0x%8.8x" % (usec_data, correlation))
-                if (correlation & corr_test) == corr_test:
-                    validation = False
-                    log("PPS Correlation Complete")
-                elif (correlation & corr_test) == 0:
-                    validation = True
-                    log("PPS Correlation Complete")
-                CLOCK.pps_pulse(usec_data << PPS_FRACTIONAL_BITS)
-            else:
-                if corr_bit == validation:
-                    log("PPS Validation failed: %d DMA late?" % usec_data)
-                    usec_data = ticks_add(usec_data, -1)
-                CLOCK.pps_pulse((usec_data << PPS_FRACTIONAL_BITS) + \
-                        (pio_data & ((1 << PPS_FRACTIONAL_BITS) - 1)))
 
         if _pps_flag:
             _pps_flag = False
             CLOCK.pps_pulse(_pps_tick)
+
+        if pps_timestamp.blend_fifos(_pps_sm[0], _pps_sm[2]):
+            CLOCK.pps_pulse(pps_timestamp.value)
 
         # GPS UART feed
         n = uart.any()
