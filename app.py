@@ -202,7 +202,7 @@ except ImportError:
     import binascii as ubinascii  # type: ignore
 
 import machine
-from machine import Pin, I2C, UART
+from machine import Pin, I2C, UART, mem32
 try:
     from machine import WDT
 except ImportError:
@@ -393,10 +393,15 @@ def unix_us_from_ymdhms(y,mo,d,hh,mm,ss,us=0):
     days = _days_from_civil(y,mo,d) - _DAYS_1970_01_01
     return (((days*24+hh)*60+mm)*60+ss)*1_000_000 + us
 
-def ntp_from_unix_us(unix_us):
-    sec = unix_us//1_000_000 + NTP_DELTA
-    frac = ((unix_us % 1_000_000) << 32) // 1_000_000
-    return sec & 0xFFFFFFFF, frac & 0xFFFFFFFF
+def ntp_from_unix_us(unix_us, fr=False):
+    if fr:
+        sec = (unix_us >> UNIX_FRACTIONAL_BITS) // 1_000_000
+        frac = ((unix_us % (1_000_000 << UNIX_FRACTIONAL_BITS)) << 32) \
+                // (1_000_000 << UNIX_FRACTIONAL_BITS)
+    else:
+        sec = unix_us // 1_000_000
+        frac = ((unix_us % 1_000_000) << 32) // 1_000_000
+    return (sec + NTP_DELTA) & 0xFFFFFFFF, frac & 0xFFFFFFFF
 
 def set_machine_rtc_from_unix(unix_us):
     try:
@@ -445,6 +450,7 @@ class Rolling_Integer:
                 return(out << self.shift_out)
             else:
                 return(out >> abs(self.shift_out))
+        return(0)
 
     def store_read(self, data):
         self.store(data)
@@ -457,12 +463,23 @@ FLAG_STABILIZED   = 0x04
 FLAG_STABLE_NOW   = 0x08
 FLAG_PPS_LOCK     = 0x10
 
-PERIOD_FRACTIONAL_BITS = 10
+PPS_FRACTIONAL_BITS = 7
+PERIOD_FRACTIONAL_BITS = 16
+UNIX_FRACTIONAL_BITS = 12
+
+TICKS_FR_PERIOD = 1 << (30 + PPS_FRACTIONAL_BITS)
+TICKS_FR_MAX = TICKS_FR_PERIOD - 1
+TICKS_FR_HALF = TICKS_FR_PERIOD // 2
+
+def ticks_diff_fr(ticks1, ticks2):
+    diff = (ticks1 - ticks2) & TICKS_FR_MAX
+    diff = ((diff + TICKS_FR_HALF) & TICKS_FR_MAX) - TICKS_FR_HALF
+    return diff
 
 class ClockDiscipline:
     def __init__(self):
         self._base_unix_us = None
-        self._base_ticks_us = None
+        self._base_ticks_us_fr = None
         self._last_served = 0
         self._corr_q32 = 1 << 32
 
@@ -472,13 +489,13 @@ class ClockDiscipline:
         self.last_gps_ms = 0
 
         self.last_pps_ms = 0
-        self.last_pps_tick_us = None
+        self.last_pps_tick_us_fr = None
         self.pps_period_avg_us = None
         self.pps_good = 0
         self.pps_locked = False
 
         self.pps_anchor_unix_s = None
-        self.pps_anchor_tick_us = None
+        self.pps_anchor_tick_us_fr = None
 
         self.ever_stabilized = False
         self._stable_run_s = 0
@@ -491,26 +508,53 @@ class ClockDiscipline:
         self.peer_median_offset_us = 0
         self.peer_sample_count = 0
 
-    def _set_base(self, unix_us, base_tick_us=None):
+    def _set_base_fr(self, unix_us, base_tick_us_fr=None):
         self._base_unix_us = int(unix_us)
-        self._base_ticks_us = ticks_us() if base_tick_us is None else int(base_tick_us)
+        self._base_ticks_us_fr = ticks_us() << PPS_FRACTIONAL_BITS \
+                if base_tick_us_fr is None else int(base_tick_us_fr)
         if self._base_unix_us > self._last_served:
             self._last_served = self._base_unix_us
 
     def now_unix_us(self, now_ticks_us=None):
-        if self._base_unix_us is None or self._base_ticks_us is None:
-            return None
-        if now_ticks_us:
-            dt = ticks_diff(now_ticks_us, self._base_ticks_us)
+        if now_ticks_us is not None:
+            return(self.now_unix_us_fr(now_ticks_us << PPS_FRACTIONAL_BITS))
         else:
-            dt = ticks_diff(ticks_us(), self._base_ticks_us)
-        dt_corr = (int(dt * (1<<10)) * int(self._corr_q32)) >> 42
+            return(self.now_unix_us_fr())
+
+    def now_unix_us_fr(self, now_ticks_us_fr=None):
+        if self._base_unix_us is None or self._base_ticks_us_fr is None:
+            return None
+        if now_ticks_us_fr:
+            dt = ticks_diff_fr(now_ticks_us_fr, self._base_ticks_us_fr)
+        else:
+            dt = ticks_diff(ticks_us() << PPS_FRACTIONAL_BITS, \
+                    self._base_ticks_us_fr)
+        dt_corr = (int(dt * (1<<10)) * int(self._corr_q32)) >> (42+PPS_FRACTIONAL_BITS)
         est = int(self._base_unix_us) + int(dt_corr)
-        if not now_ticks_us:
+        if not now_ticks_us_fr:
             if est < self._last_served:
                 est = self._last_served
             else:
                 self._last_served = est
+        return est
+
+    def now_unix_fr(self, now_ticks_us_fr=None):
+        if self._base_unix_us is None or self._base_ticks_us_fr is None:
+            return None
+        if now_ticks_us_fr:
+            dt = ticks_diff_fr(now_ticks_us_fr, self._base_ticks_us_fr)
+        else:
+            dt = ticks_diff(ticks_us() << PPS_FRACTIONAL_BITS, \
+                    self._base_ticks_us_fr)
+        dt_corr = (int(dt * (1<<10)) * int(self._corr_q32)) >> (42+PPS_FRACTIONAL_BITS-UNIX_FRACTIONAL_BITS)
+        est = int(self._base_unix_us << UNIX_FRACTIONAL_BITS) + int(dt_corr)
+        '''
+        if not now_ticks_us_fr:
+            if est < self._last_served:
+                est = self._last_served
+            else:
+                self._last_served = est
+        '''
         return est
 
     def flags(self):
@@ -594,22 +638,36 @@ class ClockDiscipline:
     def ntp_leap(self):
         return 0 if self.ntp_stratum() < 16 else 3
 
-    def pps_pulse(self, pps_tick_us):
+    def pps_pulse(self, pps_tick_us_fr):
         nowms = ticks_ms()
         self.last_pps_ms = nowms
-        #log("PPS:", pps_tick_us)
-        #log("UNIX:", CLOCK.now_unix_us(pps_tick_us))
+        '''
+        log("PPS:~ ", int(pps_tick_us_fr >> PPS_FRACTIONAL_BITS))
+        log("PPS: 0x%16.16x" % pps_tick_us_fr)
+        log("UNIX-us:",CLOCK.now_unix_us_fr(pps_tick_us_fr))
+        unix = CLOCK.now_unix_fr(pps_tick_us_fr)
+        if unix is not None:
+            log("UNIX-fr: 0x%16.16x _%6.6d.%s" % (unix, (unix >> UNIX_FRACTIONAL_BITS) % 1_000_000, \
+                    ("{:.9f}".format((unix & ((1<<UNIX_FRACTIONAL_BITS)-1)) * \
+                    (1/(1<<UNIX_FRACTIONAL_BITS)))).split(".")[1]))
+        '''
 
-        if self.last_pps_tick_us is not None:
-            period = int(ticks_diff(int(pps_tick_us), int(self.last_pps_tick_us)))
-            if PPS_PERIOD_VALID_MIN_US <= period <= PPS_PERIOD_VALID_MAX_US:
+        if self.last_pps_tick_us_fr is not None:
+            period = int(ticks_diff_fr(int(pps_tick_us_fr), int(self.last_pps_tick_us_fr)))
+            if PPS_PERIOD_VALID_MIN_US <= int(period >> PPS_FRACTIONAL_BITS) <= PPS_PERIOD_VALID_MAX_US:
                 if self.pps_period_avg_us is None:
-                    # 2^5 = 32 samples, output shifted up by 10 fractional bits
-                    self.pps_period_avg_us = Rolling_Integer(5, PERIOD_FRACTIONAL_BITS)
+                    # 2^5 = 32 samples, output shifted up by 'x' fractional bits
+                    self.pps_period_avg_us = Rolling_Integer(5, \
+                            PERIOD_FRACTIONAL_BITS - PPS_FRACTIONAL_BITS)
 
                 avg_us = self.pps_period_avg_us.store_read(period)
                 self._update_corr_from_period(avg_us)
-                #log("PPS:", period, "R-Avg:~", float(avg_us) / (1<<PERIOD_FRACTIONAL_BITS))
+                '''
+                log("Period:~", float(period) / (1<<PPS_FRACTIONAL_BITS), \
+                        "R-Avg:~", float(avg_us) / (1<<PERIOD_FRACTIONAL_BITS))
+                log("Period: 0x%16.16x R-Avg: 0x%16.16x" % (period \
+                        << (PERIOD_FRACTIONAL_BITS - PPS_FRACTIONAL_BITS), avg_us))
+                '''
 
                 if abs(int(avg_us >> PERIOD_FRACTIONAL_BITS) - 1_000_000) <= PPS_LOCK_TOL_US:
                     self.pps_good += 1
@@ -622,12 +680,12 @@ class ClockDiscipline:
                 self.pps_good = 0
                 self.pps_locked = False
 
-        self.last_pps_tick_us = int(pps_tick_us)
+        self.last_pps_tick_us_fr = int(pps_tick_us_fr)
 
         if self.pps_anchor_unix_s is not None:
             self.pps_anchor_unix_s = int(self.pps_anchor_unix_s) + 1
-            self.pps_anchor_tick_us = int(pps_tick_us)
-            self._set_base(int(self.pps_anchor_unix_s) * 1_000_000, base_tick_us=self.pps_anchor_tick_us)
+            self.pps_anchor_tick_us_fr = int(pps_tick_us_fr)
+            self._set_base_fr(int(self.pps_anchor_unix_s) * 1_000_000, self.pps_anchor_tick_us_fr)
 
     def gps_rmc(self, unix_us, valid, fix_type, rmc_rx_tick_us):
         nowms = ticks_ms()
@@ -640,18 +698,17 @@ class ClockDiscipline:
             return
 
         gps_unix_s = int((int(unix_us) + 500_000) // 1_000_000)
-
         aligned = False
-        if self.last_pps_tick_us is not None:
-            skew = abs(int(ticks_diff(int(rmc_rx_tick_us), int(self.last_pps_tick_us))))
+        if self.last_pps_tick_us_fr is not None:
+            skew = abs(int(ticks_diff(int(rmc_rx_tick_us), int(self.last_pps_tick_us_fr >> PPS_FRACTIONAL_BITS))))
             if skew <= RMC_ALIGN_WINDOW_US:
                 self.pps_anchor_unix_s = gps_unix_s
-                self.pps_anchor_tick_us = int(self.last_pps_tick_us)
-                self._set_base(gps_unix_s * 1_000_000, base_tick_us=self.pps_anchor_tick_us)
+                self.pps_anchor_tick_us_fr = int(self.last_pps_tick_us_fr)
+                self._set_base_fr(gps_unix_s * 1_000_000, self.pps_anchor_tick_us_fr)
                 aligned = True
 
         if (self._base_unix_us is None) and (not aligned):
-            self._set_base(int(unix_us), base_tick_us=int(rmc_rx_tick_us))
+            self._set_base_fr(int(unix_us), int(rmc_rx_tick_us << PPS_FRACTIONAL_BITS))
 
         if self.gps_lock and self.pps_locked and (self.pps_anchor_unix_s is not None) and self.pps_present():
             self.last_trusted_ref_ms = nowms
@@ -1293,7 +1350,7 @@ class NTPServer:
             return 4
         return vn
 
-    def _build_reply(self, req, t_recv_us, t_xmt_us):
+    def _build_reply(self, req, t_recv_us, t_xmt_us, fr=False):
         # Basic NTP server response compatible with SNTP/NTPv3/NTPv4 clients.
         # Echo client transmit timestamp into originate timestamp.
         try:
@@ -1320,10 +1377,12 @@ class NTPServer:
         ref_us = t_xmt_us
         if CLOCK.pps_anchor_unix_s is not None:
             ref_us = int(CLOCK.pps_anchor_unix_s) * 1_000_000
+            ref_sec, ref_frac = ntp_from_unix_us(ref_us, False)
+        else:
+            ref_sec, ref_frac = ntp_from_unix_us(ref_us, fr)
 
-        ref_sec, ref_frac = ntp_from_unix_us(ref_us)
-        rec_sec, rec_frac = ntp_from_unix_us(t_recv_us)
-        xmt_sec, xmt_frac = ntp_from_unix_us(t_xmt_us)
+        rec_sec, rec_frac = ntp_from_unix_us(t_recv_us, fr)
+        xmt_sec, xmt_frac = ntp_from_unix_us(t_xmt_us, fr)
 
         struct.pack_into("!BBBB", self.pkt, 0, first & 0xFF, stratum & 0xFF, poll & 0xFF, precision & 0xFF)
         struct.pack_into("!II", self.pkt, 4, root_delay & 0xFFFFFFFF, root_disp & 0xFFFFFFFF)
@@ -1334,7 +1393,7 @@ class NTPServer:
         struct.pack_into("!II", self.pkt, 40, xmt_sec, xmt_frac)    # Transmit Timestamp
         return
 
-    def _build_kod(self, req, t_recv_us, t_xmt_us, code=b"RATE"):
+    def _build_kod(self, req, t_recv_us, t_xmt_us, code=b"RATE", fr=False):
         # Kiss-o'-Death packet: stratum 0, refid = 4-char code (e.g., RATE, DENY)
         try:
             org_sec, org_frac = struct.unpack_from("!II", req, 40)
@@ -1353,9 +1412,9 @@ class NTPServer:
         root_delay = 0
         root_disp = 0
 
-        ref_sec, ref_frac = ntp_from_unix_us(t_xmt_us)
-        rec_sec, rec_frac = ntp_from_unix_us(t_recv_us)
-        xmt_sec, xmt_frac = ntp_from_unix_us(t_xmt_us)
+        ref_sec, ref_frac = ntp_from_unix_us(t_xmt_us, fr)
+        rec_sec, rec_frac = ntp_from_unix_us(t_recv_us, fr)
+        xmt_sec, xmt_frac = ntp_from_unix_us(t_xmt_us, fr)
 
         struct.pack_into("!BBBB", self.pkt, 0, first & 0xFF, stratum & 0xFF, poll & 0xFF, precision & 0xFF)
         struct.pack_into("!II", self.pkt, 4, root_delay & 0xFFFFFFFF, root_disp & 0xFFFFFFFF)
@@ -1435,7 +1494,8 @@ class NTPServer:
                         tstamp_irq = tstamp
                         wl_irq_data[(index - i) & 0b111][1] = False
             if tstamp_irq is not None:
-                now1 = CLOCK.now_unix_us(tstamp_irq)
+                #now1 = CLOCK.now_unix_us(tstamp_irq)
+                now1 = CLOCK.now_unix_fr(tstamp_irq << PPS_FRACTIONAL_BITS)
             else:
                 # drop, do not sent a response packet
                 #log("NTP No timestamp match", tstamp_pkt)
@@ -1462,9 +1522,10 @@ class NTPServer:
             if not self._rate_ok(ip):
                 if NTP_SEND_KOD_ON_LIMIT:
                     t_xmt_us = ticks_us()
-                    t_xmt = CLOCK.now_unix_us(ticks_add(t_xmt_us, pkt_build_us)) or t_recv
+                    #t_xmt = CLOCK.now_unix_us(ticks_add(t_xmt_us, pkt_build_us)) or t_recv
+                    t_xmt = CLOCK.now_unix_fr(ticks_add(t_xmt_us, pkt_build_us) << PPS_FRACTIONAL_BITS) or t_recv
                     try:
-                        self._build_kod(data, t_recv, t_xmt, b"RATE")
+                        self._build_kod(data, t_recv, t_xmt, b"RATE", True)
                         self.sock.sendto(self.pkt, addr)
                         # --- END of time critical ---
                     except Exception:
@@ -1479,9 +1540,10 @@ class NTPServer:
 
             # Compensate for delay building packet, ~2500us
             t_xmt_us = ticks_us()
-            t_xmt = CLOCK.now_unix_us(ticks_add(t_xmt_us, pkt_build_us)) or t_recv
+            #t_xmt = CLOCK.now_unix_us(ticks_add(t_xmt_us, pkt_build_us)) or t_recv
+            t_xmt = CLOCK.now_unix_fr(ticks_add(t_xmt_us, pkt_build_us) << PPS_FRACTIONAL_BITS) or t_recv
             try:
-                self._build_reply(data, t_recv, t_xmt)
+                self._build_reply(data, t_recv, t_xmt, True)
                 self.sock.sendto(self.pkt, addr)
                 t_pkt_us = ticks_us()
                 # --- END of time critical ---
@@ -2412,6 +2474,32 @@ def init_led():
         return Pin(25, Pin.OUT)
 
 # ---------------- PPS IRQ plumbing ----------------
+
+from os import uname
+
+if 'RP2040' in uname().machine:
+    CLOCKS_BASE = 0x40008000
+    IO_BANK0_BASE = 0x40014000
+    TIMERBASE = 0x40054000
+    PIO0_BASE = 0x50200000
+
+    CLOCK_GPOUT0 = 8
+    DIV_OFFSET = 8
+    REF_CLK = 0xA
+    WATCHDOG_COUNT = 0x40058000 + 0x2C
+else:
+    # Pico2 uses different addressing and bit fields!!!
+    CLOCKS_BASE = 0x40010000
+    IO_BANK0_BASE = 0x40028000
+    TIMERBASE = 0x400b0000      # Timer0
+    #TIMERBASE = 0x400b8000      # Timer1
+    PIO0_BASE = 0x50200000
+
+    CLOCK_GPOUT0 = 9
+    DIV_OFFSET = 16
+    REF_CLK = 0xB
+    WATCHDOG_COUNT = 0x40108000 + 0x20
+
 _pps_tick = 0
 _pps_flag = False
 
@@ -2423,8 +2511,9 @@ wl_irq_data = [[0, False],[0, False],[0, False],[0, False],
 wl_irq_index = 0
 
 # as global to prevent GC clearing them...
-dma_timestamp = None
-dma_trigger = None
+dma_relay = None
+dma_detect = None
+dma_trashcan = bytearray(4)
 
 dma_wl_timestamp = None
 dma_wl_trigger = None
@@ -2440,7 +2529,7 @@ else: # rp2040
     TIMERBASE = 0x40054000
 
 @rp2.asm_pio()
-def dma_relay():
+def pio_relay():
     wrap_target()
 
     pull(block)                 # Pull 32-bit from TX-FIFO to ISR
@@ -2450,22 +2539,72 @@ def dma_relay():
     wrap()
 
 @rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
-def dma_detect_gpio():
-    wrap_target()
+def pio_detect_gpio():
+    pull(block)
+    mov(y, osr)
 
+    label("reset")
+    mov(x, y)
+
+    wrap_target()
     label("wait_for_high")
     jmp(pin, "pin_is_high")
     wrap()
 
     label("pin_is_high")
+    irq(clear, 4)               # immediately trigger Sync
     push(noblock)
 
     label("wait_for_low")
     jmp(pin, "wait_for_low")
-    jmp("wait_for_high")
+
+    jmp(x_dec, "wait_for_high2")
+    jmp("reset")
+
+    label("wait_for_high2")
+    jmp(pin, "wait_for_low")
+    jmp("wait_for_high2")
+
+@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
+def pio_detect_gpio_count():
+    mov(x, null)
+    jmp(x_dec, "sync_1")
+    label("sync_1")
+    jmp(x_dec, "sync_2")
+    label("sync_2")
+
+    irq(block, 4)               # Wait for sync'ed start,
+                                # then count every 2 cycles
+    label("synced")
+    jmp(x_dec, "dec_1")         # Dec X, jump not important
+    label("dec_1")
+    jmp(pin, "synced")          # jump if pin is still high
+                                # fall-through when pin low
+    label("wait_for_it")
+    wrap_target()
+    jmp(x_dec, "dec_2")         # Dec X, jump not important
+    label("dec_2")
+    jmp(pin, "trigger")         # THE trigger, pin has gone high
+    wrap()                      # fall-through wraps in zero time
+
+    label("trigger")
+    mov(isr, invert(x))         # inverted down count -> up count
+    push(noblock)
+    jmp(x_dec, "dec_3")         # Dec X, jump not important
+    label("dec_3")
+    jmp(x_dec, "triggered")     # Dec X, jump not important
+
+    label("triggered")
+    jmp(x_dec, "dec_4")         # Dec X, jump not important
+    label("dec_4")
+    jmp(pin, "triggered")       # jump if pin is still high
+                                # fall-through when pin low
+    jmp(x_dec, "dec_5")
+    label("dec_5")
+    jmp("wait_for_it")
 
 @rp2.asm_pio(sideset_init=[rp2.PIO.OUT_LOW])
-def both_pins_high():
+def pio_both_pins_high():
     label("check_pins")
     mov(isr, invert(null)) .side(0) # clear output before checking pins
     in_(pins, 2)
@@ -2489,78 +2628,191 @@ def both_pins_high():
     jmp(x_dec, "check_pins")        # jump if x!=0
     wrap()
 
+@rp2.asm_pio()
+def pio_nop():
+    wrap_target()
+    irq(block, 4)               # Wait for sync'ed start,
+    wrap()
+
 def _wl_irq(pin):
     global wl_irq_data, wl_irq_index
-    while _pps_sm[3].rx_fifo():
+    while _pps_sm[4].rx_fifo():
         wl_irq_index += 1
-        wl_irq_data[wl_irq_index & 0b111][0] = _pps_sm[3].get() & 0x3FFFFFFF
+        wl_irq_data[wl_irq_index & 0b111][0] = _pps_sm[4].get() & 0x3FFFFFFF
         wl_irq_data[wl_irq_index & 0b111][1] = True
+
+def nudge_lock(sm):
+    # Enable CLOCK_GPOUT0 at same divisor/phase as 1us counter
+    # so that PIO blocks can sync to it...
+    if 'RP2040' in uname().machine:
+        divider = mem32[WATCHDOG_COUNT] & 0x1FF
+    else:
+        divider = mem32[WATCHDOG_COUNT-4] & 0x1FF
+
+    # select pin mode CLOCK_GPOUT0 (Func F8/F9) on Pin 21
+    mem32[IO_BANK0_BASE + 0xAC] = CLOCK_GPOUT0
+
+    # select divider to match Watchdog's 1us tick, derrived from Ref-Clk
+    mem32[CLOCKS_BASE + 0x00] = 0
+    mem32[CLOCKS_BASE + 0x04] = divider << DIV_OFFSET
+    mem32[CLOCKS_BASE + 0x00] = (1 << 11) + (REF_CLK << 5)
+
+    loops = divider * 2
+    count = 2
+    #log("Ready to nudge-lock to 1us Tick")
+    while True:
+        if sm.rx_fifo():
+            data = sm.get()
+            if 'RP2040' in uname().machine:
+                data = (data >> 11)
+            #log("Watchdog/Tick-Gen Countdown 0x%3.3x" % (data & 0x1FF))
+
+            count -= 1
+            if count == 0:
+                if (data & 0x1FF) != divider:
+                    loops -= 1
+                    if loops == 0:
+                        log("Nudge-Lock Fail")
+                        return False
+
+                    # nudge CLOCK_GPOUT0 to change phase slightly
+                    #print("Nudge CLOCK_GPOUT0")
+                    mem32[CLOCKS_BASE + 0x00] = mem32[CLOCKS_BASE + 0x00] | (1 << 20)
+                    mem32[CLOCKS_BASE + 0x00] = mem32[CLOCKS_BASE + 0x00] & 0xFFEFFFFF
+                    count = 2
+                else:
+                    log("Nudge-Lock Success")
+                    return True
 
 def setup_pps_pio_dma():
     global _pps_sm
-    global dma_timestamp, dma_trigger
+    global dma_relay, dma_detect
     global dma_wl_timestamp, dma_wl_trigger
 
     if not ENABLE_PPS:
         return None
 
+    # set the CPU clock, to allow PIO cycle to exactly match to 1us
+    if freq() != 256000000:
+        freq(256000000)
+    log("CPU Freq:", freq())
+
     # Set up the state machines to run as fast a possible
     _pps_sm = []
-    _pps_sm.append(rp2.StateMachine(0, dma_relay, freq=freq()))
-    _pps_sm.append(rp2.StateMachine(1, dma_detect_gpio, freq=freq(),
+    _pps_sm.append(rp2.StateMachine(0, pio_relay, freq=freq()))
+    _pps_sm.append(rp2.StateMachine(1, pio_detect_gpio, freq=freq(),
+                               jmp_pin=Pin(21)))
+
+    # 'detect' only trigger DMA every x inputs
+    _pps_sm[1].put(2000)
+    for m in _pps_sm:
+        m.active(1)
+
+    _pps_sm.append(rp2.StateMachine(2, pio_detect_gpio_count, freq=freq(),
                                jmp_pin=Pin(PPS_GPIO)))
+    _pps_sm.append(rp2.StateMachine(3, pio_nop, freq=freq()))
 
     # PIO to recreate synthetic-WL-IRQ
     if NET_MODE == "wifi":
         p = Pin(26, Pin.IN)
-        p.irq(trigger=Pin.IRQ_RISING, handler=_wl_irq)
-        _pps_sm.append(rp2.StateMachine(2, both_pins_high, freq=int(freq()/40),
+
+        # note: Pico-1W something else which is using PIO1-0
+        _pps_sm.append(rp2.StateMachine(5, pio_relay, freq=freq()))
+        _pps_sm.append(rp2.StateMachine(6, pio_both_pins_high, freq=int(freq()/64),
                                in_base=Pin(24),
                                sideset_base=Pin(26)))
-        _pps_sm.append(rp2.StateMachine(3, dma_relay, freq=freq()))
-
-    for m in _pps_sm:
-        m.active(1)
+        p.irq(trigger=Pin.IRQ_RISING, handler=_wl_irq)
 
     # Allocate DMA channel(s)
-    dma_timestamp = rp2.DMA()
-    dma_trigger = rp2.DMA()
+    dma_relay = rp2.DMA()
+    dma_detect = rp2.DMA()
+
+    # Security system disables DMA acces by default...
+    if 'RP2350' in uname().machine:
+        ACCESSCTRL_BASE = 0x40060000
+        ACCESSCTRL_PASSWORD = 0xACCE0000
+
+        PERIPH_OFFSET = 0xD4            # TICKS
+        mem32[ACCESSCTRL_BASE + PERIPH_OFFSET] = mem32[ACCESSCTRL_BASE + PERIPH_OFFSET] \
+                                                 | ACCESSCTRL_PASSWORD | 0x40 | 0x08
 
     # configure for 32-bit timestamps
-    dma_timestamp_ctrl = dma_timestamp.pack_ctrl(
-        #treq_sel=0,                  # DREQ_PIO0_TX0 - As fast as possible?
-        size=2,                      # 4-byte transfers
-        inc_read=False,              # Don't Increment read address each time you send
-        inc_write=False,             # Write address stays the same (the Pio TX-FIFO)
-
-        high_pri = True,
-        chain_to = dma_trigger.channel,
-        enable=True)
-
-    dma_trigger_ctrl = dma_trigger.pack_ctrl(
-        treq_sel=5,                     # DREQ_PIO0_RX1
+    dma_relay_ctrl = dma_relay.pack_ctrl(
         size=2,                         # 4-byte transfers
         inc_read=False,                 # Don't Increment read address each time you send
         inc_write=False,                # Write address stays the same (the Pio TX-FIFO)
 
         high_pri = True,
-        chain_to = dma_timestamp.channel,
+        chain_to = dma_detect.channel,
+        enable=True)
+
+    dma_detect_ctrl = dma_detect.pack_ctrl(
+        treq_sel=5,                     # rate limit to DREQ_PIO0_RX1
+        size=2,                         # 4-byte transfers
+        inc_read=False,                 # Don't Increment read address each time you send
+        inc_write=False,                # Write address stays the same (the Pio TX-FIFO)
+
+        high_pri = True,
+        chain_to = dma_relay.channel,
         enable=True)
 
     # Begin data transfer:
-    dma_timestamp.config(
-        read=TIMERBASE + 0x28,      # Address of TIMERAWL Register (u-sec counter)
-        write=_pps_sm[0],           # State machine object. This should go to the TX-FIFO.
+    dma_relay.config(
+        read=WATCHDOG_COUNT,
+        write=_pps_sm[0],               # tx_fifo(),
         count=1,
-        ctrl=dma_timestamp_ctrl,
+        ctrl=dma_relay_ctrl,
         trigger=False)
 
-    dma_trigger.config(
-        read=_pps_sm[1],                # what else can I use if I want FIFO intact?
-        write=_pps_sm[1],
+    dma_detect.config(
+        read=_pps_sm[1],                # rx_fifo(),
+        write=dma_trashcan,             # discard data...
         count=1,
-        ctrl=dma_trigger_ctrl,
+        ctrl=dma_detect_ctrl,
         trigger=True)
+
+    # repeated attempts to enable 1us counter output, may fail
+    for i in range(5, 0, -1):
+        if nudge_lock(_pps_sm[0]) == True:
+            break
+        if i == 1:
+            log("Failed to nudge-lock")
+            exit(1)
+
+    dma_detect.active(0)
+
+    log("Starting last StateMachine, so it syncs to 1us tick")
+    for m in _pps_sm:
+        m.active(1)
+    '''
+    _pps_sm[2].active(1)
+    '''
+    while not _pps_sm[2].rx_fifo():
+        _pps_sm[2].active(1)
+        time.sleep(0.1)
+
+    log("Shutdown 2nd SM, reconfigure and restart")
+    _pps_sm[1].active(0)
+    _pps_sm[1].restart()
+    while _pps_sm[0].rx_fifo():
+        data = _pps_sm[0].get()
+    while _pps_sm[1].rx_fifo():
+        data = _pps_sm[1].get()
+
+    # change JmpPin to sense GPIO16
+    mem32[PIO0_BASE + 0xE4] = mem32[PIO0_BASE + 0xE4] & 0xF0FFFFFF| (16 << 24)
+    _pps_sm[1].put(0)               # trigger DMA every time
+    _pps_sm[1].active(1)
+
+    # reconfigure DMA to read 1us counter and restart it
+    dma_relay.config(
+        read=TIMERBASE + 0x28,      # Address of TIMERAWL Register (u-sec counter)
+        write=_pps_sm[0],           # tx_fifo(),
+        count=1,
+        ctrl=dma_relay_ctrl,
+        trigger=False)
+    dma_detect.active(1)
+
 
     if NET_MODE == "wifi":
         dma_wl_timestamp = rp2.DMA()
@@ -2578,7 +2830,7 @@ def setup_pps_pio_dma():
             enable=True)
 
         dma_wl_trigger_ctrl = dma_wl_trigger.pack_ctrl(
-            treq_sel=6,                     # DREQ_PIO0_RX2
+            treq_sel=14,                    # DREQ_PIO1_RX2
             size=2,                         # 4-byte transfers
             inc_read=False,                 # Don't Increment read address each time you send
             inc_write=False,                # Write address stays the same (the Pio TX-FIFO)
@@ -2590,14 +2842,14 @@ def setup_pps_pio_dma():
         # Begin data transfer:
         dma_wl_timestamp.config(
             read=TIMERBASE + 0x28,          # Address of TIMERAWL Register (u-sec counter)
-            write=_pps_sm[3],               # State machine object. This should go to the TX-FIFO.
+            write=_pps_sm[4],               # State machine object. This should go to the TX-FIFO.
             count=1,
             ctrl=dma_wl_timestamp_ctrl,
             trigger=False)
 
         dma_wl_trigger.config(
-            read=_pps_sm[2],                # what else can I use if I want FIFO intact?
-            write=_pps_sm[2],
+            read=_pps_sm[5],
+            write=dma_trashcan,             # discard data
             count=1,
             ctrl=dma_wl_trigger_ctrl,
             trigger=True)
@@ -2654,6 +2906,10 @@ def main():
     #setup_pps()
     setup_pps_pio_dma()
 
+    validation = None
+    correlation = 0xAAAAAAAA
+    corr_test = (1 << 8) - 1
+
     nic, nic_mode, portal = network_init_with_portal(boot_ms)
 
     ntp = NTPServer()
@@ -2696,9 +2952,40 @@ def main():
         # PPS event
         global _pps_flag, _pps_tick
         global _pps_sm
+        usec_data = None
+        pio_data = None
         if _pps_sm and _pps_sm[0].rx_fifo():
-            #log("PPS FIFO:", _pps_sm[0].rx_fifo())
-            CLOCK.pps_pulse(_pps_sm[0].get() & 0x3FFFFFFF)
+            while _pps_sm[0].rx_fifo():
+                usec_data = _pps_sm[0].get() & 0x3FFFFFFF
+            #log("PPS timestamped by 1us at 0x%8.8x" % usec_data)
+
+            if _pps_sm[2].rx_fifo():
+                while _pps_sm[2].rx_fifo():
+                    pio_data = _pps_sm[2].get()
+                #log("PPS timestamped by PIO at 0x%8.8x %d 0x%2.2x" % (pio_data, \
+                #            (pio_data >> PPS_FRACTIONAL_BITS) & 1, pio_data & 0x7F))
+
+        if usec_data is not None and pio_data is not None:
+            # XOR the usec and PIO data, ie comapare odd/even of the lowest (whole) digit
+            corr_bit = (usec_data & 1) ^ ((pio_data >> PPS_FRACTIONAL_BITS) & 1)
+            correlation = ((correlation & 0x7FFFFFFF) << 1) + corr_bit
+
+            if validation is None:
+                log("PPS Correlating %d : 0x%8.8x" % (usec_data, correlation))
+                if (correlation & corr_test) == corr_test:
+                    validation = False
+                    log("PPS Correlation Complete")
+                elif (correlation & corr_test) == 0:
+                    validation = True
+                    log("PPS Correlation Complete")
+                CLOCK.pps_pulse(usec_data << PPS_FRACTIONAL_BITS)
+            else:
+                if corr_bit == validation:
+                    log("PPS Validation failed: %d DMA late?" % usec_data)
+                    usec_data = ticks_add(usec_data, -1)
+                CLOCK.pps_pulse((usec_data << PPS_FRACTIONAL_BITS) + \
+                        (pio_data & ((1 << PPS_FRACTIONAL_BITS) - 1)))
+
         if _pps_flag:
             _pps_flag = False
             CLOCK.pps_pulse(_pps_tick)
