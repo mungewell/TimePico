@@ -2629,6 +2629,7 @@ def main():
     led = init_led()
     led.value(0)
 
+    log("MemFree:", gc.mem_free())
     wdt = None
     if ENABLE_WDT and WDT is not None:
         try:
@@ -2637,11 +2638,15 @@ def main():
         except Exception as e:
             log("WDT not available:", e)
 
+    disp = None
     i2c = I2C(I2C_ID, sda=Pin(I2C_SDA), scl=Pin(I2C_SCL), freq=400_000)
-    disp = HT16K33_7Seg(i2c, HT16K33_ADDR, DISPLAY_BRIGHTNESS_DAY)
-    current_brightness = DISPLAY_BRIGHTNESS_DAY
-    disp.show_dashes()
-    disp.draw()
+    try:
+        disp = HT16K33_7Seg(i2c, HT16K33_ADDR, DISPLAY_BRIGHTNESS_DAY)
+        current_brightness = DISPLAY_BRIGHTNESS_DAY
+        disp.show_dashes()
+        disp.draw()
+    except:
+        pass
 
     uart = UART(GPS_UART_ID, baudrate=GPS_BAUD, tx=Pin(GPS_TX), rx=Pin(GPS_RX))
     uart.init(bits=8, parity=None, stop=1)
@@ -2722,7 +2727,7 @@ def main():
         ntp.serve_once()
 
         # Display update (also refresh during NTP debug flash toggles)
-        if (ticks_diff(now, last_display_ms) > 200) or (_ntp_flash_dirty):
+        if disp and ((ticks_diff(now, last_display_ms) > 200) or (_ntp_flash_dirty)):
             last_display_ms = now
 
             # If portal PIN should be displayed (AP always; STA briefly after access), show it.
