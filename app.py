@@ -478,6 +478,9 @@ def ticks_diff_fr(ticks1, ticks2):
     diff = ((diff + TICKS_FR_HALF) & TICKS_FR_MAX) - TICKS_FR_HALF
     return diff
 
+def ticks_add_fr(ticks, delta):
+    return (ticks + delta) & TICKS_FR_MAX
+
 class ClockDiscipline:
     def __init__(self):
         self._base_unix_us = None
@@ -686,7 +689,15 @@ class ClockDiscipline:
 
         if self.pps_anchor_unix_s is not None:
             self.pps_anchor_unix_s = int(self.pps_anchor_unix_s) + 1
-            self.pps_anchor_tick_us_fr = int(pps_tick_us_fr)
+            if self.pps_anchor_tick_us_fr is not None and self.pps_period_avg_us is not None:
+                self.pps_anchor_tick_us_fr = ticks_add_fr(self.pps_anchor_tick_us_fr, \
+                        avg_us >> (PERIOD_FRACTIONAL_BITS - PPS_FRACTIONAL_BITS))
+                '''
+                log("Anchor: 0x%16.16x 0x%8.8x" % (self.pps_anchor_tick_us_fr, \
+                        ticks_diff_fr(self.pps_anchor_tick_us_fr, pps_tick_us_fr)))
+                '''
+            else:
+                self.pps_anchor_tick_us_fr = int(pps_tick_us_fr)
             self._set_base_fr(int(self.pps_anchor_unix_s) * 1_000_000, self.pps_anchor_tick_us_fr)
 
     def gps_rmc(self, unix_us, valid, fix_type, rmc_rx_tick_us):
