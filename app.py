@@ -2656,6 +2656,26 @@ def pio_detect_gpio_falling():
     jmp(pin, "wait_for_low")
     jmp("wait_for_high")
 
+'''
+@rp2.asm_pio(set_init=rp2.PIO.OUT_LOW)
+def pio_fake_pps():
+    pull(block)         # Pull the delay count (7987) from TX FIFO into OSR
+    mov(x, osr)
+
+    wrap_target()
+    pull(noblock)       # Optionally update the delay count:
+                        # 'A nonblocking PULL on an empty FIFO has the same effect as MOV OSR, X.'
+    mov(x, osr)
+
+    set(pins, 1) [7]    # Drive pin HIGH for 8 cycles (1 ms at 8 kHz)
+    set(pins, 0)
+    mov(y, x)
+
+    label("delay_loop")
+    jmp(y_dec, "delay_loop")
+    wrap()
+'''
+
 class timestamp(object):
     def __init__(self):
         self.value = None
@@ -2691,6 +2711,7 @@ class timestamp(object):
                     pio_data = sm_pio.get()
             else:
                 # something went very wrong...
+                #log("Something bad!")
                 self.purge_fifos(sm_usec, sm_pio)
                 return False
 
@@ -2712,6 +2733,7 @@ class timestamp(object):
                 if test_bit == self.locked:
                     # correct for late DMA
                     usec_data = ticks_add(usec_data, -1)
+                    #log("Late DMA")
 
                 # blend together
                 self.value = (usec_data << PPS_FRACTIONAL_BITS) + \
@@ -2821,6 +2843,27 @@ def setup_pps_pio_dma():
     elif PPS_FRACTIONAL_BITS == 6:
         if freq() != 128000000:
             freq(128000000)
+    elif PPS_FRACTIONAL_BITS == 8 and 'RP2350' in uname().machine:
+        # Normal brownout
+        machine.mem32[0x4010001c] = 0x5AFE0091
+        time.sleep_ms(100)
+
+        # More forgiving flash timing
+        machine.mem32[0x400d000c] = 0x60007304
+
+        # Unlock VREG CTRL
+        machine.mem32[0x40100004] = 0x5AFEA150
+
+        # 1.7V
+        # WARNING CHIP MAY GET HOT!!
+        machine.mem32[0x4010000c] = 0x5AFE0150
+        time.sleep_ms(100)
+
+        if freq() != 512000000:
+            freq(512000000)
+    else:
+        log("PPS_FRACTIONAL_BITS=%d not supported" % PPS_FRACTIONAL_BITS)
+        exit(1)
     log("CPU Freq:", freq())
 
     # Set up the state machines to run as fast a possible
@@ -2872,6 +2915,13 @@ def setup_pps_pio_dma():
         _pps_sm.append(rp2.StateMachine(6, pio_detect_gpio_falling, freq=freq(),
                                jmp_pin=Pin(WIZ_IRQ)))
         _pps_sm[4].irq(handler=net_irq_handler, hard=False)
+
+    '''
+    # Fake 1PPS output for testing
+    _pps_sm.append(rp2.StateMachine(7, pio_fake_pps, freq=8_000,
+                           set_base=Pin(14)))
+    _pps_sm[6].put(7987)
+    '''
 
     # Allocate DMA channel(s)
     dma_relay = rp2.DMA()
