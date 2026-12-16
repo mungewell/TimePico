@@ -466,10 +466,14 @@ if NET_MODE == "wifi":
     PPS_FRACTIONAL_BITS = 6     # stock Pico-W/2W can not cope with 256MHz CPU
 else:
     PPS_FRACTIONAL_BITS = 7
+
+# Uncomment to force RP2350 to run at 512MHz
+PPS_FRACTIONAL_BITS = 8
+
 PERIOD_FRACTIONAL_BITS = 16
 UNIX_FRACTIONAL_BITS = 12
 
-TICKS_FR_PERIOD = 1 << (30 + PPS_FRACTIONAL_BITS)
+TICKS_FR_PERIOD = 1 << 38
 TICKS_FR_MAX = TICKS_FR_PERIOD - 1
 TICKS_FR_HALF = TICKS_FR_PERIOD // 2
 
@@ -515,14 +519,14 @@ class ClockDiscipline:
 
     def _set_base_fr(self, unix_us, base_tick_us_fr=None):
         self._base_unix_us = int(unix_us)
-        self._base_ticks_us_fr = ticks_us() << PPS_FRACTIONAL_BITS \
+        self._base_ticks_us_fr = ticks_us() << 8\
                 if base_tick_us_fr is None else int(base_tick_us_fr)
         if self._base_unix_us > self._last_served:
             self._last_served = self._base_unix_us
 
     def now_unix_us(self, now_ticks_us=None):
         if now_ticks_us is not None:
-            return(self.now_unix_us_fr(now_ticks_us << PPS_FRACTIONAL_BITS))
+            return(self.now_unix_us_fr(now_ticks_us << 8))
         else:
             return(self.now_unix_us_fr())
 
@@ -532,9 +536,8 @@ class ClockDiscipline:
         if now_ticks_us_fr:
             dt = ticks_diff_fr(now_ticks_us_fr, self._base_ticks_us_fr)
         else:
-            dt = ticks_diff(ticks_us() << PPS_FRACTIONAL_BITS, \
-                    self._base_ticks_us_fr)
-        dt_corr = (int(dt * (1<<10)) * int(self._corr_q32)) >> (42+PPS_FRACTIONAL_BITS)
+            dt = ticks_diff(ticks_us() << 8, self._base_ticks_us_fr)
+        dt_corr = (int(dt * (1<<10)) * int(self._corr_q32)) >> 50
         est = int(self._base_unix_us) + int(dt_corr)
         if not now_ticks_us_fr:
             if est < self._last_served:
@@ -549,9 +552,8 @@ class ClockDiscipline:
         if now_ticks_us_fr:
             dt = ticks_diff_fr(now_ticks_us_fr, self._base_ticks_us_fr)
         else:
-            dt = ticks_diff(ticks_us() << PPS_FRACTIONAL_BITS, \
-                    self._base_ticks_us_fr)
-        dt_corr = (int(dt * (1<<10)) * int(self._corr_q32)) >> (42+PPS_FRACTIONAL_BITS-UNIX_FRACTIONAL_BITS)
+            dt = ticks_diff(ticks_us() << 8, self._base_ticks_us_fr)
+        dt_corr = (int(dt * (1<<10)) * int(self._corr_q32)) >> (50-UNIX_FRACTIONAL_BITS)
         est = int(self._base_unix_us << UNIX_FRACTIONAL_BITS) + int(dt_corr)
         '''
         if not now_ticks_us_fr:
@@ -647,7 +649,7 @@ class ClockDiscipline:
         nowms = ticks_ms()
         self.last_pps_ms = nowms
         '''
-        log("PPS:~ ", int(pps_tick_us_fr >> PPS_FRACTIONAL_BITS))
+        log("PPS:~ ", int(pps_tick_us_fr >> 8))
         log("PPS: 0x%16.16x" % pps_tick_us_fr)
         log("UNIX-us:",CLOCK.now_unix_us_fr(pps_tick_us_fr))
         unix = CLOCK.now_unix_fr(pps_tick_us_fr)
@@ -659,19 +661,18 @@ class ClockDiscipline:
 
         if self.last_pps_tick_us_fr is not None:
             period = int(ticks_diff_fr(int(pps_tick_us_fr), int(self.last_pps_tick_us_fr)))
-            if PPS_PERIOD_VALID_MIN_US <= int(period >> PPS_FRACTIONAL_BITS) <= PPS_PERIOD_VALID_MAX_US:
+            if PPS_PERIOD_VALID_MIN_US <= int(period >> 8) <= PPS_PERIOD_VALID_MAX_US:
                 if self.pps_period_avg_us is None:
                     # 2^5 = 32 samples, output shifted up by 'x' fractional bits
-                    self.pps_period_avg_us = Rolling_Integer(5, \
-                            PERIOD_FRACTIONAL_BITS - PPS_FRACTIONAL_BITS)
+                    self.pps_period_avg_us = Rolling_Integer(5, PERIOD_FRACTIONAL_BITS - 8)
 
                 avg_us = self.pps_period_avg_us.store_read(period)
                 self._update_corr_from_period(avg_us)
                 '''
-                log("Period:~", float(period) / (1<<PPS_FRACTIONAL_BITS), \
+                log("Period:~", float(period) / (1<<8), \
                         "R-Avg:~", float(avg_us) / (1<<PERIOD_FRACTIONAL_BITS))
                 log("Period: 0x%16.16x R-Avg: 0x%16.16x" % (period \
-                        << (PERIOD_FRACTIONAL_BITS - PPS_FRACTIONAL_BITS), avg_us))
+                        << (PERIOD_FRACTIONAL_BITS - 8), avg_us))
                 '''
 
                 if abs(int(avg_us >> PERIOD_FRACTIONAL_BITS) - 1_000_000) <= PPS_LOCK_TOL_US:
@@ -691,7 +692,7 @@ class ClockDiscipline:
             self.pps_anchor_unix_s = int(self.pps_anchor_unix_s) + 1
             if self.pps_anchor_tick_us_fr is not None and self.pps_period_avg_us is not None:
                 self.pps_anchor_tick_us_fr = ticks_add_fr(self.pps_anchor_tick_us_fr, \
-                        avg_us >> (PERIOD_FRACTIONAL_BITS - PPS_FRACTIONAL_BITS))
+                        avg_us >> (PERIOD_FRACTIONAL_BITS - 8))
                 '''
                 log("Anchor: 0x%16.16x 0x%8.8x" % (self.pps_anchor_tick_us_fr, \
                         ticks_diff_fr(self.pps_anchor_tick_us_fr, pps_tick_us_fr)))
@@ -713,7 +714,7 @@ class ClockDiscipline:
         gps_unix_s = int((int(unix_us) + 500_000) // 1_000_000)
         aligned = False
         if self.last_pps_tick_us_fr is not None:
-            skew = abs(int(ticks_diff(int(rmc_rx_tick_us), int(self.last_pps_tick_us_fr >> PPS_FRACTIONAL_BITS))))
+            skew = abs(int(ticks_diff(int(rmc_rx_tick_us), int(self.last_pps_tick_us_fr >> 8))))
             if skew <= RMC_ALIGN_WINDOW_US:
                 self.pps_anchor_unix_s = gps_unix_s
                 self.pps_anchor_tick_us_fr = int(self.last_pps_tick_us_fr)
@@ -721,7 +722,7 @@ class ClockDiscipline:
                 aligned = True
 
         if (self._base_unix_us is None) and (not aligned):
-            self._set_base_fr(int(unix_us), int(rmc_rx_tick_us << PPS_FRACTIONAL_BITS))
+            self._set_base_fr(int(unix_us), int(rmc_rx_tick_us << 8))
 
         if self.gps_lock and self.pps_locked and (self.pps_anchor_unix_s is not None) and self.pps_present():
             self.last_trusted_ref_ms = nowms
@@ -1159,7 +1160,7 @@ class PeerMonitor:
             if net_irq_index is not None:
                 tstamp_net = scan_net_irq_table(tstamp_pkt)
                 if tstamp_net is not None:
-                    tstamp_net = tstamp_net >> PPS_FRACTIONAL_BITS
+                    tstamp_net = tstamp_net >> 8
             elif HAS_RECVFROM_TS:
                 tstamp_net = tstamp_pkt
             else:
@@ -1296,11 +1297,11 @@ def scan_net_irq_table(tstamp_pkt=None, window=1000):
             if tstamp_pkt is None or not HAS_RECVFROM_TS:
                 # can't perform matching, just use latest WL-IRQ timestamp
                 return tstamp
-            if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp >> PPS_FRACTIONAL_BITS) < 0:
+            if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp >> 8) < 0:
                 # packet is from earlier IRQ, skip
                 #log("NTP timestamp lookup skipped")
                 continue
-            if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp >> PPS_FRACTIONAL_BITS) < window:
+            if ticks_diff(tstamp_pkt & 0x3FFFFFFF, tstamp >> 8) < window:
                 # packet is within 600us of WL-IRQ timestamp
                 net_irq_data[(index - i) & 0b111][1] = False
                 return tstamp
@@ -1463,7 +1464,7 @@ class NTPServer:
             now = ticks_us()
             for i in range(8):
                 if net_irq_data[i][1]:
-                    if ticks_diff(now, (net_irq_data[i][0]) >> PPS_FRACTIONAL_BITS) > 50_000:
+                    if ticks_diff(now, (net_irq_data[i][0]) >> 8) > 50_000:
                         # IRQ is too old, expire it
                         net_irq_data[i][1] = False
 
@@ -1508,9 +1509,9 @@ class NTPServer:
             if net_irq_index is not None:
                 tstamp_net = scan_net_irq_table(tstamp_pkt)
             elif HAS_RECVFROM_TS:
-                tstamp_net = (tstamp_pkt << PPS_FRACTIONAL_BITS)
+                tstamp_net = (tstamp_pkt << 8)
             else:
-                tstamp_net = (now << PPS_FRACTIONAL_BITS)
+                tstamp_net = (now << 8)
 
             if tstamp_net is not None:
                 #now1 = CLOCK.now_unix_us(tstamp_net)
@@ -1542,7 +1543,7 @@ class NTPServer:
                 if NTP_SEND_KOD_ON_LIMIT:
                     t_xmt_us = ticks_us()
                     #t_xmt = CLOCK.now_unix_us(ticks_add(t_xmt_us, pkt_build_us)) or t_recv
-                    t_xmt = CLOCK.now_unix_fr(ticks_add(t_xmt_us, pkt_build_us) << PPS_FRACTIONAL_BITS) or t_recv
+                    t_xmt = CLOCK.now_unix_fr(ticks_add(t_xmt_us, pkt_build_us) << 8) or t_recv
                     try:
                         self._build_kod(data, t_recv, t_xmt, b"RATE", True)
                         self.sock.sendto(self.pkt, addr)
@@ -1560,7 +1561,7 @@ class NTPServer:
             # Compensate for delay building packet, ~2500us
             t_xmt_us = ticks_us()
             #t_xmt = CLOCK.now_unix_us(ticks_add(t_xmt_us, pkt_build_us)) or t_recv
-            t_xmt = CLOCK.now_unix_fr(ticks_add(t_xmt_us, pkt_build_us) << PPS_FRACTIONAL_BITS) or t_recv
+            t_xmt = CLOCK.now_unix_fr(ticks_add(t_xmt_us, pkt_build_us) << 8) or t_recv
             try:
                 self._build_reply(data, t_recv, t_xmt, True)
                 self.sock.sendto(self.pkt, addr)
@@ -2679,6 +2680,7 @@ def pio_fake_pps():
 class timestamp(object):
     def __init__(self):
         self.value = None
+        self.prev = None
         self.locked = None
         self.correlation = 0xAAAAAAAA
         self.corbits = 8
@@ -2690,14 +2692,37 @@ class timestamp(object):
         self.locked = None
         self.correlation = 0xAAAAAAAA
 
-    def purge_fifos(self, sm_usec, sm_pio):
-        if sm_usec.rx_fifo() or sm_pio.rx_fifo():
+    def flush_fifos(self, sm_usec, sm_pio, purge=False):
+        e = False
+
+        # pause Relay, whilst counting how many entries are used
+        sm_usec.active(0)
+        c = sm_usec.rx_fifo()
+        c += sm_usec.tx_fifo()
+        sm_usec.active(1)
+
+        # If there are 4 or more, we has possibly overflowed
+        if c >= 4:
+            e = True
+
+        if purge:
+            # forcefully remove everything
             while sm_usec.rx_fifo():
                 data = sm_usec.get()
             while sm_pio.rx_fifo():
                 data = sm_pio.get()
+        else:
+            for i in range(c):
+                if sm_usec.rx_fifo():
+                    sm_usec.get()
+                else:
+                    e = True
+                if sm_pio.rx_fifo():
+                    sm_pio.get()
+                else:
+                    e = True
 
-        self.reset_lock()
+        return e
 
     def blend_fifos(self, sm_usec, sm_pio):
         usec_data = None
@@ -2708,16 +2733,16 @@ class timestamp(object):
 
             if sm_pio.rx_fifo():
                 if sm_pio.rx_fifo():
-                    pio_data = sm_pio.get()
+                    pio_data = sm_pio.get() << (8-PPS_FRACTIONAL_BITS)
             else:
                 # something went very wrong...
-                #log("Something bad!")
-                self.purge_fifos(sm_usec, sm_pio)
+                print("Something bad happened!")
+                self.flush_fifos(sm_usec, sm_pio, True)
                 return False
 
         if usec_data is not None and pio_data is not None:
             # XOR the usec and PIO data, ie comapare odd/even of the lowest (whole) digit
-            test_bit = (usec_data & 1) ^ ((pio_data >> PPS_FRACTIONAL_BITS) & 1)
+            test_bit = (usec_data & 1) ^ ((pio_data >> 8) & 1)
             self.correlation = ((self.correlation & 0x7FFFFFFF) << 1) + test_bit
 
             if self.locked is None:
@@ -2727,8 +2752,10 @@ class timestamp(object):
                 elif (self.correlation & corr_test) == 0:
                     self.locked = True
 
-                # just send us value
-                self.value = usec_data << PPS_FRACTIONAL_BITS
+            if self.locked is None:
+                # just store integer value
+                self.prev = self.value
+                self.value = usec_data << 8
             else:
                 if test_bit == self.locked:
                     # correct for late DMA
@@ -2736,11 +2763,33 @@ class timestamp(object):
                     #log("Late DMA")
 
                 # blend together
-                self.value = (usec_data << PPS_FRACTIONAL_BITS) + \
-                        (pio_data & ((1 << PPS_FRACTIONAL_BITS) - 1))
+                self.prev = self.value
+                self.value = (usec_data << 8) + (pio_data & 0xFF )
 
             return True
         return False
+
+    '''
+    def display(self, ref = None):
+        neg = False
+        if self.value is None:
+            return ""
+        if ref is None:
+            value = self.value
+        else:
+            value = ticks_diff_fr(self.value, ref)
+            if value < 0:
+                neg = True
+                value = ticks_diff_fr(ref, self.value)
+
+        s_value = str(value >> 8)
+        if self.locked is None:
+            return("%s%s" % ("-" if neg else "", s_value))
+
+        return("%s%s.%s" % ("-" if neg else "", s_value, \
+                ("{:.9f}".format((value & ((1<<8)-1)) * \
+                (1/(1<<8)))).split(".")[1]))
+    '''
 
 def net_irq_handler(sm):
     global net_timestamp
@@ -3012,10 +3061,10 @@ def setup_pps_pio_dma():
     dma_detect.active(1)
 
     log("Ensure FIFOs are flushed")
-    pps_timestamp.purge_fifos(_pps_sm[0], _pps_sm[2])
+    pps_timestamp.flush_fifos(_pps_sm[0], _pps_sm[2])
 
     net_timestamp = timestamp()
-    net_timestamp.purge_fifos(_pps_sm[4], _pps_sm[3])
+    net_timestamp.flush_fifos(_pps_sm[4], _pps_sm[3])
 
     if NET_MODE == "wifi" or NET_MODE == "wiznet":
         dma_net_timestamp = rp2.DMA()
