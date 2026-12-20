@@ -468,7 +468,7 @@ else:
     PPS_FRACTIONAL_BITS = 7
 
 # Uncomment to force RP2350 to run at 512MHz
-PPS_FRACTIONAL_BITS = 8
+#PPS_FRACTIONAL_BITS = 8
 
 PERIOD_FRACTIONAL_BITS = 16
 UNIX_FRACTIONAL_BITS = 12
@@ -645,12 +645,24 @@ class ClockDiscipline:
     def ntp_leap(self):
         return 0 if self.ntp_stratum() < 16 else 3
 
+    def event_pulse(self, event_tick_us_fr):
+        '''
+        log("Event:~ ", int(event_tick_us_fr >> 8))
+        log("Event: 0x%10.10x" % event_tick_us_fr)
+        log("Ev-UNIX-us:",CLOCK.now_unix_us_fr(event_tick_us_fr))
+        '''
+        unix = CLOCK.now_unix_fr(event_tick_us_fr)
+        if unix is not None:
+            log("Ev-UNIX-fr: 0x%16.16x _%6.6d.%s" % (unix, (unix >> UNIX_FRACTIONAL_BITS) % 1_000_000, \
+                    ("{:.9f}".format((unix & ((1<<UNIX_FRACTIONAL_BITS)-1)) * \
+                    (1/(1<<UNIX_FRACTIONAL_BITS)))).split(".")[1]))
+
     def pps_pulse(self, pps_tick_us_fr):
         nowms = ticks_ms()
         self.last_pps_ms = nowms
         '''
         log("PPS:~ ", int(pps_tick_us_fr >> 8))
-        log("PPS: 0x%16.16x" % pps_tick_us_fr)
+        log("PPS: 0x%10.10x" % pps_tick_us_fr)
         log("UNIX-us:",CLOCK.now_unix_us_fr(pps_tick_us_fr))
         unix = CLOCK.now_unix_fr(pps_tick_us_fr)
         if unix is not None:
@@ -2507,6 +2519,7 @@ if 'RP2040' in uname().machine:
     CLOCKS_BASE = 0x40008000
     IO_BANK0_BASE = 0x40014000
     TIMERBASE = 0x40054000
+    DMA_BASE = 0x50000000
     PIO0_BASE = 0x50200000
 
     FUNC_CLOCK_GPOUT = 8
@@ -2519,6 +2532,7 @@ else:
     IO_BANK0_BASE = 0x40028000
     TIMERBASE = 0x400b0000      # Timer0
     #TIMERBASE = 0x400b8000      # Timer1
+    DMA_BASE = 0x50000000
     PIO0_BASE = 0x50200000
 
     FUNC_CLOCK_GPOUT = 9
@@ -2536,27 +2550,27 @@ net_irq_data = [[0, False],[0, False],[0, False],[0, False],
                [0, False],[0, False],[0, False],[0, False]]
 net_irq_index = None
 
+'''
 # as global to prevent GC clearing them...
-dma_relay = None
-dma_detect = None
+dma_setdreq = None
+dma_timestamp = None
+dma_setdreq_ctrl = None
+dma_timestamp_ctrl = None
+'''
+
 dma_trashcan = bytearray(4)
 
-dma_net_timestamp = None
-dma_net_trigger = None
+dma_toggle_bit = bytearray(4)
+dma_toggle_bit[2] = 0x02        # equiv to 1 << 17
 
-@rp2.asm_pio()
-def pio_relay():
-    wrap_target()
+dma_change_bit = bytearray(4)
+if 'RP2040' in uname().machine:
+    dma_change_bit[2] = 0x02            # DREQ equiv to 0x04 << 15
+else:
+    dma_change_bit[2] = 0x08            # DREQ equiv to 0x04 << 17
 
-    pull(block)                 # Pull 32-bit from TX-FIFO to ISR
-    mov(isr, osr)               # copy ISR to OSR
-    push(block)                 # Push 32-bit from OSR to RX-FIFO
-    irq(rel(0))
-
-    wrap()
-
-@rp2.asm_pio()
-def pio_detect_gpio():
+@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
+def pio_sync_gpclk():
     pull(block)
     mov(y, osr)
 
@@ -2582,8 +2596,8 @@ def pio_detect_gpio():
     jmp(pin, "wait_for_low")
     jmp("wait_for_high2")
 
-@rp2.asm_pio(fifo_join=rp2.PIO.JOIN_RX)
-def pio_detect_gpio_count():
+@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW)
+def pio_detect_rising_counter():
     mov(x, null)
     jmp(x_dec, "sync_1")
     label("sync_1")
@@ -2620,6 +2634,45 @@ def pio_detect_gpio_count():
     label("dec_5")
     jmp("wait_for_it")
 
+@rp2.asm_pio()
+def pio_relay():
+    wrap_target()
+
+    pull(block)                 # Pull 32-bit from TX-FIFO to ISR
+    mov(isr, osr)               # copy ISR to OSR
+    push(block)                 # Push 32-bit from OSR to RX-FIFO
+    irq(rel(0))
+
+    wrap()
+
+@rp2.asm_pio(sideset_init=rp2.PIO.OUT_LOW)
+def pio_fake_pps():
+    pull(block)                 # Pull the 'pulse length' (640_000-6=639_994 for 5ms at 128MHz)
+    mov(isr, osr)               # use ISR a 32-bit storage register
+
+    pull(block)                 # Pull the 'loop length' (128_000_000-pulse-7=127_359_995 for 1s at 128MHz)
+    mov(x, osr)
+
+    wrap_target()
+    mov(y, isr)
+    push(noblock) .side(1)      # Drive output pin HIGH for pre-programmed 'pulse length'
+    mov(isr, y)
+
+    label("delay_pulse")
+    jmp(y_dec, "delay_pulse")
+
+    pull(noblock)               # Optionally update the 'loop length':
+    mov(x, osr)                 # 'A nonblocking PULL on an empty FIFO has the same effect as MOV OSR, X.'
+    mov(y, isr)
+
+    push(noblock) .side(0)      # Drive output pin LOW for re-programmable 'loop length'
+    mov(isr, y)
+    mov(y, x)
+
+    label("delay_loop")
+    jmp(y_dec, "delay_loop")
+    wrap()
+
 @rp2.asm_pio(sideset_init=[rp2.PIO.OUT_LOW], fifo_join=rp2.PIO.JOIN_RX)
 def pio_both_pins_high():
     label("check_pins")
@@ -2644,38 +2697,6 @@ def pio_both_pins_high():
 
     jmp(x_dec, "check_pins")        # jump if x!=0
     wrap()
-
-@rp2.asm_pio(out_init=rp2.PIO.OUT_LOW, fifo_join=rp2.PIO.JOIN_RX)
-def pio_detect_gpio_falling():
-    label("wait_for_low")
-    jmp(pin, "wait_for_low")
-
-    label("pin_is_low")
-    push(noblock)
-
-    label("wait_for_high")
-    jmp(pin, "wait_for_low")
-    jmp("wait_for_high")
-
-'''
-@rp2.asm_pio(set_init=rp2.PIO.OUT_LOW)
-def pio_fake_pps():
-    pull(block)         # Pull the delay count (7987) from TX FIFO into OSR
-    mov(x, osr)
-
-    wrap_target()
-    pull(noblock)       # Optionally update the delay count:
-                        # 'A nonblocking PULL on an empty FIFO has the same effect as MOV OSR, X.'
-    mov(x, osr)
-
-    set(pins, 1) [7]    # Drive pin HIGH for 8 cycles (1 ms at 8 kHz)
-    set(pins, 0)
-    mov(y, x)
-
-    label("delay_loop")
-    jmp(y_dec, "delay_loop")
-    wrap()
-'''
 
 class timestamp(object):
     def __init__(self):
@@ -2804,7 +2825,7 @@ def net_irq_handler(sm):
         net_irq_data[net_irq_index & 0b111][0] = _pps_sm[4].get() & 0x3FFFFFFF
         net_irq_data[net_irq_index & 0b111][1] = True
     '''
-    while net_timestamp.blend_fifos(_pps_sm[4], _pps_sm[3]):
+    while net_timestamp.blend_fifos(relays[2], trigs[2]):
         net_irq_index += 1
         net_irq_data[net_irq_index & 0b111][0] = net_timestamp.value
         net_irq_data[net_irq_index & 0b111][1] = True
@@ -2876,14 +2897,23 @@ def nudge_lock(sm):
                     return True
 
 def setup_pps_pio_dma():
-    global _pps_sm, pps_timestamp
-    global dma_relay, dma_detect
-
-    global net_timestamp
-    global dma_net_timestamp, dma_net_trigger
+    global trigs, relays
+    global dma_setdreq, dma_timestamp
+    #global dma_setdreq_ctrl, dma_timestamp_ctrl
+    global pps_timestamp, event_timestamp, net_timestamp
 
     if not ENABLE_PPS:
         return None
+
+    if NET_MODE == "wifi":
+        TRIGGERS = [15, 14, 26]
+        INVERT = [False, True, False]
+    elif NET_MODE == "wiznet":
+        TRIGGERS = [15, 14, WIZ_IRQ]
+        INVERT = [False, True, True]
+    else:
+        TRIGGERS = [15]
+        INVERT = [False]
 
     # set the CPU clock, to allow PIO cycle to be an exact multiple of 1us
     if PPS_FRACTIONAL_BITS == 7:
@@ -2916,67 +2946,52 @@ def setup_pps_pio_dma():
     log("CPU Freq:", freq())
 
     # Set up the state machines to run as fast a possible
-    _pps_sm = []
-    _pps_sm.append(rp2.StateMachine(0, pio_relay, freq=freq()))
-    if NET_MODE == "wifi":
-        # GPIO23 so we use CLK_GPOUT0
-        _pps_sm.append(rp2.StateMachine(1, pio_detect_gpio, freq=freq(),
-                               jmp_pin=Pin(21)))
-    else:
-        # GPIO21 so we use CLK_GPOUT1
-        _pps_sm.append(rp2.StateMachine(1, pio_detect_gpio, freq=freq(),
-                               jmp_pin=Pin(23)))
+    trigs = []
+    for i in range(len(TRIGGERS)):
+        # Set pull up/pull down resistors
+        if INVERT[i]:
+            pin = Pin(TRIGGERS[i], Pin.IN, Pin.PULL_UP)
+        else:
+            pin = Pin(TRIGGERS[i], Pin.IN, Pin.PULL_DOWN)
 
-    # 'detect' only trigger DMA every x inputs
-    _pps_sm[1].put(2000)
-    for m in _pps_sm:
+        trigs.append(rp2.StateMachine(i, pio_detect_rising_counter, \
+                    freq=freq(), jmp_pin=Pin(TRIGGERS[i])))
+
+        # pre-load (un-used) TX_FIFOs so there's only 1 space left in each
+        trigs[i].put(0)
+        trigs[i].put(0)
+        trigs[i].put(0)
+
+        # Invert the input trigger sense, via the GPIOx_CTRL register function
+        j= IO_BANK0_BASE + 0x04 + (0x08 * TRIGGERS[i])
+        mem32[j] = (mem32[j] & 0xFFFCFFFF) + (INVERT[i] << 16) #+ (1 << 17)
+
+    relays = []
+    for i in range(len(trigs)):
+        relays.append(rp2.StateMachine(5 + i, pio_relay, freq=freq()))
+
+    # last relay also load ISR to handle network IC's IRQ
+    if NET_MODE == "wifi" or NET_MODE == "wiznet":
+        relays[2].irq(handler=net_irq_handler, hard=False)
+    for m in relays:
         m.active(1)
 
-    _pps_sm.append(rp2.StateMachine(2, pio_detect_gpio_count, freq=freq(),
-                               jmp_pin=Pin(PPS_GPIO)))
-    '''
-    #_pps_sm.append(rp2.StateMachine(3, pio_nop, freq=freq(),
-    _pps_sm.append(rp2.StateMachine(3, pio_detect_gpio_count, freq=freq(),
-                               jmp_pin=Pin(WIZ_IRQ)))
-
-    # clone 'count' SM2 onto 'nop' SM3 (ie overwrite 'SM3_EXECCTRL')
-    # 'nop' will then just continue running into SM2's address space
-    mem32[PIO0_BASE + 0x114] = (mem32[PIO0_BASE + 0xFC] & 0xE0FFFFFF) | (WIZ_IRQ << 24)
-    mem32[PIO0_BASE + 0x118] = mem32[PIO0_BASE + 0x100]
-    '''
-
+    log("Setting up SYNC")
+    sync = []
     if NET_MODE == "wifi":
-        _pps_sm.append(rp2.StateMachine(3, pio_detect_gpio_count, freq=freq(),
-                               jmp_pin=Pin(26)))
+        # GPIO23 in use, so we use CLK_GPOUT0
+        sync.append(rp2.StateMachine(3, pio_sync_gpclk, freq=freq(),
+                               jmp_pin=Pin(21)))
+    else:
+        # GPIO21 in use, so we use CLK_GPOUT1
+        sync.append(rp2.StateMachine(3, pio_sync_gpclk, freq=freq(),
+                               jmp_pin=Pin(23)))
 
-        # PIO to recreate synthetic-WL-IRQ
-        # note: Pico-1W/2W has already used '4' (PIO1-0) for the CYW43 driver
-        _pps_sm.append(rp2.StateMachine(5, pio_relay, freq=freq()))
-        _pps_sm.append(rp2.StateMachine(6, pio_both_pins_high, freq=int(freq()/32),
-                               in_base=Pin(24),
-                               sideset_base=Pin(26)))
-        _pps_sm[4].irq(handler=net_irq_handler, hard=False)
-    elif NET_MODE == "wiznet":
-        _pps_sm.append(rp2.StateMachine(3, pio_detect_gpio_count, freq=freq(),
-                               jmp_pin=Pin(WIZ_IRQ)))
+    # 'detect' only triggers DMA every x inputs, to give script time to process
+    sync[0].put(2_000)
+    sync[0].active(1)
 
-        _pps_sm.append(rp2.StateMachine(5, pio_relay, freq=freq()))
-        _pps_sm.append(rp2.StateMachine(6, pio_detect_gpio_falling, freq=freq(),
-                               jmp_pin=Pin(WIZ_IRQ)))
-        _pps_sm[4].irq(handler=net_irq_handler, hard=False)
-
-    '''
-    # Fake 1PPS output for testing
-    _pps_sm.append(rp2.StateMachine(7, pio_fake_pps, freq=8_000,
-                           set_base=Pin(14)))
-    _pps_sm[6].put(7987)
-    '''
-
-    # Allocate DMA channel(s)
-    dma_relay = rp2.DMA()
-    dma_detect = rp2.DMA()
-
-    # Security system disables DMA acces by default...
+    # Security system disables DMA access by default... re-enable it
     if 'RP2350' in uname().machine:
         ACCESSCTRL_BASE = 0x40060000
         ACCESSCTRL_PASSWORD = 0xACCE0000
@@ -2985,126 +3000,153 @@ def setup_pps_pio_dma():
         mem32[ACCESSCTRL_BASE + PERIPH_OFFSET] = mem32[ACCESSCTRL_BASE + PERIPH_OFFSET] \
                                                  | ACCESSCTRL_PASSWORD | 0x40 | 0x08
 
-    # configure for 32-bit timestamps
-    dma_relay_ctrl = dma_relay.pack_ctrl(
-        size=2,                         # 4-byte transfers
-        inc_read=False,                 # Don't Increment read address each time you send
-        inc_write=False,                # Write address stays the same (the Pio TX-FIFO)
+    # Allocate DMA channel(s)
+    log("Setting up DMA")
+    dma_relay = []
+    dma_detect = []
+    dma_relay_ctrl = []
+    dma_detect_ctrl = []
 
-        high_pri = True,
-        chain_to = dma_detect.channel,
-        enable=True)
+    for i in range(1):                      # Only need to use 1 sync sm to align CLK_GPOUTx:
+        dma_relay.append(rp2.DMA())
+        dma_detect.append(rp2.DMA())
 
-    dma_detect_ctrl = dma_detect.pack_ctrl(
-        treq_sel=5,                     # rate limit to DREQ_PIO0_RX1
-        size=2,                         # 4-byte transfers
-        inc_read=False,                 # Don't Increment read address each time you send
-        inc_write=False,                # Write address stays the same (the Pio TX-FIFO)
-
-        high_pri = True,
-        chain_to = dma_relay.channel,
-        enable=True)
-
-    # Begin data transfer:
-    dma_relay.config(
-        read=WATCHDOG_COUNT,
-        write=_pps_sm[0],               # tx_fifo(),
-        count=1,
-        ctrl=dma_relay_ctrl,
-        trigger=False)
-
-    dma_detect.config(
-        read=_pps_sm[1],                # rx_fifo(),
-        write=dma_trashcan,             # discard data...
-        count=1,
-        ctrl=dma_detect_ctrl,
-        trigger=True)
-
-    # repeated attempts to enable 1us counter output, may fail
-    #log("attempting to nudge-lock")
-    for i in range(5, 0, -1):
-        if nudge_lock(_pps_sm[0]) == True:
-            break
-        if i == 1:
-            log("Failed to nudge-lock")
-            exit(1)
-
-    dma_detect.active(0)
-
-    log("Starting 1PPS StateMachine, confirm it syncs to 1us tick")
-    for m in _pps_sm:
-        m.active(1)
-    while True:
-        time.sleep_ms(10)
-        #log("Addr 0x0104 = 0x%8.8x" % (mem32[PIO0_BASE + 0x104]))
-        inst = mem32[PIO0_BASE + 0x108]
-        if inst != 0xA023:      # 'irq(block, 4)'
-            break
-        log("Instruction 0x%8.8x" % inst)
-
-    log("Shutdown 2nd SM, reconfigure and restart")
-    _pps_sm[1].active(0)
-    _pps_sm[1].restart()
-
-    # change JmpPin to sense PPS_GPIO
-    mem32[PIO0_BASE + 0xE4] = (mem32[PIO0_BASE + 0xE4] & 0xE0FFFFFF) | (PPS_GPIO << 24)
-    _pps_sm[1].put(0)               # trigger DMA every occurance
-    _pps_sm[1].active(1)
-
-    # reconfigure DMA to read 1us counter and restart it
-    dma_relay.config(
-        read=TIMERBASE + 0x28,      # Address of TIMERAWL Register (u-sec counter)
-        write=_pps_sm[0],           # tx_fifo(),
-        count=1,
-        ctrl=dma_relay_ctrl,
-        trigger=False)
-    dma_detect.active(1)
-
-    log("Ensure FIFOs are flushed")
-    pps_timestamp.flush_fifos(_pps_sm[0], _pps_sm[2])
-
-    net_timestamp = timestamp()
-    net_timestamp.flush_fifos(_pps_sm[4], _pps_sm[3])
-
-    if NET_MODE == "wifi" or NET_MODE == "wiznet":
-        dma_net_timestamp = rp2.DMA()
-        dma_net_trigger = rp2.DMA()
-
-        # configure for 32-bit timestamps
-        dma_net_timestamp_ctrl = dma_net_timestamp.pack_ctrl(
-            #treq_sel=0,                  # DREQ_PIO0_TX0 - As fast as possible?
-            size=2,                      # 4-byte transfers
-            inc_read=False,              # Don't Increment read address each time you send
-            inc_write=False,             # Write address stays the same (the Pio TX-FIFO)
-
-            high_pri = True,
-            chain_to = dma_net_trigger.channel,
-            enable=True)
-
-        dma_net_trigger_ctrl = dma_net_trigger.pack_ctrl(
-            treq_sel=14,                    # DREQ_PIO1_RX2
+        # configure DMA to read current watchdog count when triggered
+        dma_relay_ctrl.append(dma_relay[i].pack_ctrl(
             size=2,                         # 4-byte transfers
             inc_read=False,                 # Don't Increment read address each time you send
             inc_write=False,                # Write address stays the same (the Pio TX-FIFO)
 
             high_pri = True,
-            chain_to = dma_net_timestamp.channel,
-            enable=True)
+            chain_to = dma_detect[i].channel,
+            enable=True))
+
+        dma_detect_ctrl.append(dma_detect[i].pack_ctrl(
+            treq_sel=7,                     # rate limit to DREQ_PIO0_RX3
+            size=2,                         # 4-byte transfers
+            inc_read=False,                 # Don't Increment read address each time you send
+            inc_write=False,                # Write address stays the same (the Pio TX-FIFO)
+
+            high_pri = True,
+            chain_to = dma_relay[i].channel,
+            enable=True))
 
         # Begin data transfer:
-        dma_net_timestamp.config(
-            read=TIMERBASE + 0x28,          # Address of TIMERAWL Register (u-sec counter)
-            write=_pps_sm[4],               # State machine object. This should go to the TX-FIFO.
+        dma_relay[i].config(
+            read=WATCHDOG_COUNT,
+            write=relays[i],                # relay's tx_fifo(),
             count=1,
-            ctrl=dma_net_timestamp_ctrl,
+            ctrl=dma_relay_ctrl[i],
             trigger=False)
 
-        dma_net_trigger.config(
-            read=_pps_sm[5],
-            write=dma_trashcan,             # discard data
+        dma_detect[i].config(
+            read=sync[i],                   # read rx_fifo() to clear it,
+            write=dma_trashcan,             # discard data...
             count=1,
-            ctrl=dma_net_trigger_ctrl,
+            ctrl=dma_detect_ctrl[i],
             trigger=True)
+
+        # repeated attempts to align with 1us clock, may fail
+        for j in range(5, 0, -1):
+            if nudge_lock(relays[i]) == True:
+                break
+            if j == 1:
+                log("Failed to nudge-lock")
+                exit(1)
+
+        dma_detect[i].active(0)
+
+    log("Starting Trigger StateMachines, confirm sync'ed to 1us tick")
+    for m in trigs:
+        m.active(1)
+        time.sleep_ms(100)
+    while True:
+        # test by reading current instruction of SM2 of PIO-0
+        inst = mem32[PIO0_BASE + 0x108]
+        if inst != 0xA023:      # 'irq(block, 4)'
+            break
+        #log("Waiting... Instruction 0x%8.8x" % inst)
+    while len(sync) > 2:
+        # test by reading current instruction of SM0 of PIO-1
+        inst = mem32[PIO1_BASE + 0x0D8]
+        if inst != 0xA023:      # 'irq(block, 4)'
+            break
+        #log("Waiting... Instruction 0x%8.8x" % inst)
+
+    log("Shutdown Sync SM")
+    dma_relay[0].close()
+    dma_detect[0].close()
+    for m in sync:
+        m.active(0)
+
+    rp2.PIO(0).remove_program(pio_sync_gpclk)
+    testsm = []
+    if NET_MODE == "wifi":
+        # note: Pico-1W/2W has already used '4' (PIO1-0) for the CYW43 driver
+        # PIO to recreate synthetic-WL-IRQ
+        testsm.append(rp2.StateMachine(3, pio_both_pins_high, freq=int(freq()/32),
+                               in_base=Pin(24),
+                               sideset_base=Pin(26)))
+    else:
+        # Fake 1PPS output for testing
+        testsm.append(rp2.StateMachine(3, pio_fake_pps, freq=128_000_000,
+                               set_base=Pin(14)))
+        testsm[0].put(639_994)          # Pulse = 5ms
+        testsm[0].put(127_359_995)      # Loop  = 1s
+
+    for m in testsm:
+        m.active(1)
+
+    # configure multiple DMA to read 1us counter and restart them
+    dma_setdreq = []
+    dma_timestamp = []
+
+    dma_setdreq_ctrl = []
+    dma_timestamp_ctrl = []
+
+    for i in range(len(trigs)):
+        dma_setdreq.append(rp2.DMA())
+        dma_timestamp.append(rp2.DMA())
+
+        # configure DMA to read current watchdog count when triggered
+        dma_setdreq_ctrl.append(dma_setdreq[i].pack_ctrl(
+            treq_sel=i,                     # DREQ_PIO0_TX0 (auto-switched to/from DREQ_PIO0_RX0)
+            size=2,                         # 4-byte transfers
+            inc_read=False,
+            inc_write=False,
+            chain_to = dma_timestamp[i].channel,
+            enable=True))
+
+        dma_timestamp_ctrl.append(dma_timestamp[i].pack_ctrl(
+            size=2,                         # 4-byte transfers
+            inc_read=False,
+            inc_write=False,
+            chain_to = dma_setdreq[i].channel,
+            enable=True))
+
+        # enable (in reverse order)
+        dma_timestamp[i].config(
+            read=TIMERBASE + 0x28,                  # address of timerawl register (u-sec counter)
+            write=relays[i],
+            count=1,
+            ctrl=dma_timestamp_ctrl[i],
+            trigger=False)
+
+        dma_setdreq[i].config(
+            read=dma_change_bit,                                    # sets to DREQ_PIO0_RXx
+            write=DMA_BASE+0x100c+(0x40*dma_setdreq[i].channel),    # atomic XOR of CHx_CTRL_TRIG
+            count=2,                                # 2x, so it waits for new DREQ token from PIO
+            ctrl=dma_setdreq_ctrl[i],
+            trigger=True)
+
+    pps_timestamp = timestamp()
+    pps_timestamp.flush_fifos(relays[0], trigs[0])
+    event_timestamp = timestamp()
+    event_timestamp.flush_fifos(relays[1], trigs[1])
+
+    if NET_MODE == "wifi" or NET_MODE == "wiznet":
+        net_timestamp = timestamp()
+        net_timestamp.flush_fifos(relays[2], trigs[2])
 
     if NET_MODE == "wifi":
         log("synthetic-WL-IRQ monitor enabled on GPIO26")
@@ -3159,8 +3201,7 @@ def main():
     uart.init(bits=8, parity=None, stop=1)
 
     #setup_pps()
-    global _pps_sm, pps_timestamp
-    pps_timestamp = timestamp()
+    global trigs, relays, pps_timestamp, event_timestamp
     setup_pps_pio_dma()
 
     nic, nic_mode, portal = network_init_with_portal(boot_ms)
@@ -3209,8 +3250,13 @@ def main():
             _pps_flag = False
             CLOCK.pps_pulse(_pps_tick)
 
-        if pps_timestamp.blend_fifos(_pps_sm[0], _pps_sm[2]):
-            CLOCK.pps_pulse(pps_timestamp.value)
+        if pps_timestamp is not None:
+            if pps_timestamp.blend_fifos(relays[0], trigs[0]):
+                CLOCK.pps_pulse(pps_timestamp.value)
+
+        if event_timestamp is not None:
+            if event_timestamp.blend_fifos(relays[1], trigs[1]):
+                CLOCK.event_pulse(event_timestamp.value)
 
         # GPS UART feed
         n = uart.any()
