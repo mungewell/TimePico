@@ -201,7 +201,7 @@ try:
 except ImportError:
     import binascii as ubinascii  # type: ignore
 
-from machine import Pin, I2C, UART, mem32
+from machine import SPI, Pin, I2C, UART, mem32
 try:
     from machine import WDT
 except ImportError:
@@ -2402,7 +2402,11 @@ def network_init_with_portal(boot_ms):
     if network is None:
         raise RuntimeError("network module not available")
 
-    portal = ConfigPortal(boot_ms)
+    portal = None
+    try:
+        portal = ConfigPortal(boot_ms)
+    except:
+        pass
 
     if NET_MODE == "wifi":
         wlan = network.WLAN(network.STA_IF)
@@ -2436,7 +2440,8 @@ def network_init_with_portal(boot_ms):
                 except Exception as e:
                     log("Static IP set failed:", e)
             log("WiFi STA up:", wlan.ifconfig())
-            portal.start(ap_mode=False)
+            if portal:
+                portal.start(ap_mode=False)
             return wlan, "sta", portal
 
         # STA failed -> AP fallback
@@ -2474,13 +2479,14 @@ def network_init_with_portal(boot_ms):
             except Exception:
                 pass
             log("AP fallback up:", ap.ifconfig(), "SSID:", ssid)
-            portal.start(ap_mode=True)
+            if portal:
+                portal.start(ap_mode=True)
             return ap, "ap", portal
 
         raise RuntimeError("WiFi connect failed and AP fallback disabled")
 
     if NET_MODE == "wiznet":
-        spi = machine.SPI(
+        spi = SPI(
             WIZ_SPI_ID,
             baudrate=20_000_000,
             sck=Pin(WIZ_SCK),
@@ -2498,7 +2504,8 @@ def network_init_with_portal(boot_ms):
         if USE_STATIC_IP:
             nic.ifconfig(STATIC_IP)
         log("Wiznet up:", nic.ifconfig())
-        portal.start(ap_mode=False)
+        if portal:
+            portal.start(ap_mode=False)
         return nic, "wired", portal
 
     raise ValueError("NET_MODE must be 'wifi' or 'wiznet'")
@@ -2516,6 +2523,7 @@ from os import uname
 from machine import freq
 
 if 'RP2040' in uname().machine:
+    log("Running on RP2040")
     CLOCKS_BASE = 0x40008000
     IO_BANK0_BASE = 0x40014000
     TIMERBASE = 0x40054000
@@ -2528,6 +2536,7 @@ if 'RP2040' in uname().machine:
     WATCHDOG_COUNT = 0x40058000 + 0x2C
 else:
     # Pico2 uses different addressing and bit fields!!!
+    log("Running on RP2350")
     CLOCKS_BASE = 0x40010000
     IO_BANK0_BASE = 0x40028000
     TIMERBASE = 0x400b0000      # Timer0
@@ -2819,12 +2828,6 @@ def net_irq_handler(sm):
     if net_irq_index is None:
         net_irq_index = 0
 
-    '''
-    while _pps_sm[4].rx_fifo():
-        net_irq_index += 1
-        net_irq_data[net_irq_index & 0b111][0] = _pps_sm[4].get() & 0x3FFFFFFF
-        net_irq_data[net_irq_index & 0b111][1] = True
-    '''
     while net_timestamp.blend_fifos(relays[2], trigs[2]):
         net_irq_index += 1
         net_irq_data[net_irq_index & 0b111][0] = net_timestamp.value
@@ -3090,10 +3093,11 @@ def setup_pps_pio_dma():
     else:
         # Fake 1PPS output for testing
         testsm.append(rp2.StateMachine(3, pio_fake_pps, freq=128_000_000,
-                               set_base=Pin(14)))
+                               sideset_base=Pin(13)))
         testsm[0].put(639_994)          # Pulse = 5ms
         testsm[0].put(127_359_995)      # Loop  = 1s
 
+    log("Start Test SMs")
     for m in testsm:
         m.active(1)
 
@@ -3240,8 +3244,9 @@ def main():
             led.value(0)
 
         # Config portal (time-limited on STA/wired)
-        portal.poll(nic_mode=nic_mode, ip_info=str(getattr(nic, "ifconfig", lambda: ("", "", "", ""))()))
-        portal.stop_if_expired()
+        if portal:
+            portal.poll(nic_mode=nic_mode, ip_info=str(getattr(nic, "ifconfig", lambda: ("", "", "", ""))()))
+            portal.stop_if_expired()
 
         # PPS event
         global _pps_flag, _pps_tick
